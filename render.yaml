@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: cineloop
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: SECURE_COOKIE
+        value: "1"
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      - key: ADMIN_PASSWORD   # 管理員後台密碼：部署時在 Render 介面填寫，不寫進程式碼
+        sync: false

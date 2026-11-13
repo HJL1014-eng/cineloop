@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CineLoop 影聚｜跨平台影音搜尋與觀影社群</title>
+  <meta name="description" content="一個入口搜尋 Netflix、Disney+、HBO GO、friDay、KKTV 等平台，和好友一起追劇、共編片單。">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="logo" href="#/">Cine<span>Loop</span> <small>影聚</small></a>
+    <nav class="mainnav" id="mainnav">
+      <a href="#/" data-route="home">首頁</a>
+      <a href="#/search" data-route="search">搜尋</a>
+      <a href="#/feed" data-route="feed">動態牆</a>
+      <a href="#/lists" data-route="lists">片單</a>
+      <a href="#/me" data-route="me">我的</a>
+      <a href="#/pro" data-route="pro" class="pro-link">Pro</a>
+    </nav>
+    <div id="userbox" class="userbox"></div>
+  </header>
+
+  <main id="view" class="view"></main>
+
+  <footer class="footer">
+    CineLoop 影聚 · 示範版本：片庫與上架資訊為虛構示範資料，付款為模擬金流。
+  </footer>
+
+  <div id="modal" class="modal" hidden>
+    <div class="modal-backdrop" data-close></div>
+    <div class="modal-box" role="dialog" aria-modal="true">
+      <button class="modal-x" data-close aria-label="關閉">×</button>
+      <div id="modal-body"></div>
+    </div>
+  </div>
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
