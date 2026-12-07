@@ -55,7 +55,8 @@ function needLogin() {
 
 /* ---------------- 共用元件 ---------------- */
 function platBadge(a) {
-  const label = a.state === "included" ? "✓ 已訂閱" : a.state === "rent" ? `租借 $${a.price}` : "需訂閱";
+  if (a.state === "cinema") return `<span class="plat cinema">🎬 院線上映</span>`;
+  const label = a.state === "included" ? "✓ 已訂閱" : a.state === "cinema" ? "院線上映" : a.state === "rent" ? `租借 $${a.price}` : "需訂閱";
   return `<span class="plat ${a.state}" title="${esc(a.name)}">${esc(a.name)}・${label}</span>`;
 }
 function leavingNote(t) {
@@ -73,12 +74,17 @@ function card(t) {
       ${esc(t.title)}
     </div>
     <div class="card-body">
-      <div class="card-meta">${esc(t.genres.replaceAll(",", " / "))}</div>
+      <div class="card-meta">${releasedLabel(t)}${esc(t.genres.replaceAll(",", " / "))}</div>
       <div class="plats">${t.availability.map(platBadge).join("")}</div>
       ${leavingNote(t)}
       <div class="tags">${t.tags.map((g) => `<span class="tag" data-tag="${esc(g)}">#${esc(g)}</span>`).join("")}</div>
     </div>
   </article>`;
+}
+function releasedLabel(t) {
+  if (!t.released) return "";
+  const isCinema = t.availability.some((a) => a.state === "cinema");
+  return `${t.released.slice(5).replace("-", "/")} ${isCinema ? "上映" : "上線"} · `;
 }
 function grid(titles, empty = "找不到符合的作品") {
   return titles.length ? `<div class="grid">${titles.map(card).join("")}</div>` : `<div class="empty">${empty}</div>`;
@@ -201,7 +207,8 @@ async function openTitle(id) {
     <div><div class="poster" style="${posterBg(t.hue)}"><span class="kind">${esc(t.kind)} · ${t.year}</span>${esc(t.title)}</div></div>
     <div>
       <h2 style="font-size:1.6rem">${esc(t.title)}</h2>
-      <div class="muted small">${esc(t.genres.replaceAll(",", " / "))} · 導演 ${esc(t.director)} · 主演 ${esc(t.cast_list.replaceAll(",", "、"))}</div>
+      ${t.original && t.original !== t.title ? `<div class="muted small" style="margin:-6px 0 6px">${esc(t.original)}</div>` : ""}
+      <div class="muted small">${esc(t.genres.replaceAll(",", " / "))} · 導演 ${esc(t.director.replaceAll(",", "、"))} · 主演 ${esc(t.cast_list.replaceAll(",", "、"))}</div>
       <p>${esc(t.synopsis)}</p>
       <div class="muted small">${t.stats.want} 人準備開追 · ${t.stats.watching} 人追劇中 · ${t.stats.done} 人已完食</div>
 
@@ -219,7 +226,7 @@ async function openTitle(id) {
             ${platBadge(a)}
             ${a.days_left !== null ? `<span class="leaving">剩 ${a.days_left} 天下架</span>` : ""}
             <span class="spacer"></span>
-            <a class="btn sm primary" href="/go/${t.id}/${a.platform}" target="_blank" rel="noopener">前往觀看 ↗</a>
+            <a class="btn sm primary" href="/go/${t.id}/${a.platform}" target="_blank" rel="noopener">${a.state === "cinema" ? "查場次" : "前往觀看"} ↗</a>
           </div>`).join("")}
       </div>
 
@@ -311,7 +318,7 @@ async function adBanner() {
   return `
   <div class="ad panel" data-title="${ad.title_id}">
     <div class="ad-poster" style="${posterBg(ad.hue)}"></div>
-    <div style="flex:1"><span class="ad-label">贊助</span> <b>${esc(ad.text)}</b>
+    <div style="flex:1"><span class="ad-label">廣告版位</span> <b>${esc(ad.text)}</b>
       <div class="small muted">升級 Pro 即可享受無廣告純淨體驗</div></div>
     <a class="btn sm" href="#/pro" onclick="event.stopPropagation()">去除廣告</a>
   </div>`;
@@ -326,11 +333,21 @@ async function viewHome() {
       <section class="section"><div class="section-head"><h2>為你推薦</h2><span class="muted small">與你品味相近的使用者也在看</span></div>${grid(r.for_you.slice(0, 6))}</section>
       ${r.friends_trending.length ? `<section class="section"><div class="section-head"><h2>好友圈熱議中 🔥</h2><span class="muted small">最近 7 天好友討論度上升</span></div>${grid(r.friends_trending.slice(0, 6))}</section>` : ""}`;
   }
-  const stickers = top.slice(0, 3).map((a, i) => `
+  const cinema = all.filter((t) => t.availability.some((a) => a.state === "cinema"));
+  const streaming = all.filter((t) => !t.availability.some((a) => a.state === "cinema"));
+  // 有短評時顯示熱門短評；還沒有短評時改顯示最新作品
+  const stickers = top.length
+    ? top.slice(0, 3).map((a, i) => `
       <div class="sticker s${i + 1} float pop p${i + 1}" data-title="${a.title_id}">
         <div class="who"><span class="avatar">${esc(a.avatar)}</span>${esc(a.display_name)}</div>
         <div class="what">評《<b>${esc(a.title)}</b>》：「${esc(a.body)}」</div>
         <span class="hype">🔥 狂推 ${a.reactions.hype || 0}</span>
+      </div>`).join("")
+    : [cinema[0], streaming[0], cinema[1]].filter(Boolean).map((t, i) => `
+      <div class="sticker s${i + 1} float pop p${i + 1}" data-title="${t.id}">
+        <div class="who"><span class="avatar">${t.availability.some((a) => a.state === "cinema") ? "🎬" : "📺"}</span>${t.availability.some((a) => a.state === "cinema") ? "院線新片" : "串流新作"}</div>
+        <div class="what">《<b>${esc(t.title)}</b>》<br>${esc(t.genres.replaceAll(",", " / "))}</div>
+        <span class="hype">${releasedLabel(t)}${esc(t.availability[0]?.name || "")}</span>
       </div>`).join("");
   view.innerHTML = `
     <section class="hero">
@@ -349,10 +366,12 @@ async function viewHome() {
     ${rec}
     <section class="section"><div class="section-head"><h2>用心情找片</h2><span class="muted small">社群共創的情境標籤</span></div>
       <div class="tagcloud">${tags.map((g) => `<span class="tag" data-tag="${esc(g.tag)}">#${esc(g.tag)}</span>`).join("")}</div></section>
+    <section class="section"><div class="section-head"><h2>院線新片 🎬</h2><span class="muted small">近一個月上映</span></div>${grid(cinema)}</section>
+    <section class="section"><div class="section-head"><h2>串流新作 📺</h2><span class="muted small">近一個月上線</span></div>${grid(streaming)}</section>
     <section class="section"><div class="section-head"><h2>熱門短評</h2><span class="muted small">高讚、零劇透</span></div>
-      <div class="feed" style="max-width:none;display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr))">${top.map(post).join("")}</div></section>
-    <section class="section"><div class="section-head"><h2>即將下架 ⏳</h2><span class="muted small">再不看就沒了</span></div>${grid(leaving)}</section>
-    ${state.me ? "" : `<section class="section"><div class="section-head"><h2>最新上架</h2></div>${grid(all.slice(0, 12))}</section>`}`;
+      ${top.length ? `<div class="feed" style="max-width:none;display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr))">${top.map(post).join("")}</div>`
+        : `<div class="empty">還沒有短評，點開任何一部作品，成為第一個寫短評的人！</div>`}</section>
+    ${leaving.length ? `<section class="section"><div class="section-head"><h2>即將下架 ⏳</h2><span class="muted small">再不看就沒了</span></div>${grid(leaving)}</section>` : ""}`;
   $("#hero-search").onsubmit = (e) => {
     e.preventDefault();
     location.hash = "#/search?q=" + encodeURIComponent(e.target.q.value);
@@ -623,7 +642,7 @@ async function viewPro() {
     <div class="pricing">
       <div class="panel price-card">
         <h2>免費版</h2><div class="price">$0</div>
-        <ul><li>跨平台全局搜尋</li><li>追劇清單、動態牆、短評</li><li>共同編輯片單</li><li>年度觀影總結圖卡</li><li>含贊助廣告</li></ul>
+        <ul><li>跨平台全局搜尋</li><li>追劇清單、動態牆、短評</li><li>共同編輯片單</li><li>年度觀影總結圖卡</li><li>含廣告版位</li></ul>
         <button class="btn" disabled>${isPro ? "—" : "目前方案"}</button>
       </div>
       ${plans.map((p) => `

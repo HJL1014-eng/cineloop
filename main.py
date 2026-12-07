@@ -196,6 +196,8 @@ def enrich(titles: list[dict], user: Optional[dict]) -> list[dict]:
         days_left = (date.fromisoformat(a["leaving_on"]) - today).days if a["leaving_on"] else None
         if a["access"] == "sub":
             state = "included" if a["platform"] in mine else "need_sub"
+        elif a["access"] == "cinema":
+            state = "cinema"
         else:
             state = "rent"
         avail[a["title_id"]].append({"platform": a["platform"], "name": a["name"], "color": a["color"],
@@ -206,7 +208,7 @@ def enrich(titles: list[dict], user: Optional[dict]) -> list[dict]:
                   f"GROUP BY title_id, tag ORDER BY n DESC", *ids):
         tags[r["title_id"]].append(r["tag"])
     for t in titles:
-        order = {"included": 0, "rent": 1, "need_sub": 2}
+        order = {"included": 0, "cinema": 1, "rent": 2, "need_sub": 3}
         t["availability"] = sorted(avail[t["id"]], key=lambda a: order[a["state"]])
         t["tags"] = tags[t["id"]][:4]
         t["my_status"] = my_status.get(t["id"])
@@ -225,14 +227,14 @@ def search(request: Request, q: str = "", tag: str = "", platform: str = "", min
         args.append(tag)
     if q:
         like = f"%{q.strip()}%"
-        where.append("(t.title LIKE ? OR t.cast_list LIKE ? OR t.director LIKE ? OR t.genres LIKE ?)")
-        args += [like] * 4
+        where.append("(t.title LIKE ? OR t.original LIKE ? OR t.cast_list LIKE ? OR t.director LIKE ? OR t.genres LIKE ?)")
+        args += [like] * 5
     if platform:
         where.append("t.id IN (SELECT title_id FROM availability WHERE platform = ?)")
         args.append(platform)
     if where:
         sql += " WHERE " + " AND ".join(where)
-    sql += " ORDER BY t.year DESC, t.id"
+    sql += " ORDER BY t.released DESC, t.id"
     res = enrich(rows(sql, *args), u)
     if mine and u:
         res = [t for t in res if t["watchable_now"]]
@@ -658,7 +660,7 @@ def sponsored(request: Request):
         genre = c.most_common(1)[0][0] if c else None
     t = one("SELECT * FROM titles WHERE genres LIKE ? ORDER BY RANDOM() LIMIT 1", f"%{genre or ''}%")
     return {"title_id": t["id"], "title": t["title"], "hue": t["hue"],
-            "text": f"喜歡{genre}嗎？《{t['title']}》現正熱映中" if genre else f"本週強檔：《{t['title']}》"}
+            "text": f"喜歡{genre}嗎？推薦你看《{t['title']}》" if genre else f"本週推薦：《{t['title']}》"}
 
 
 @app.get("/go/{tid}/{platform}")

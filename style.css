@@ -144,6 +144,7 @@ label.field .input { margin-top: 6px; }
 .plat { font-size: .72rem; font-weight: 700; padding: 2px 8px; border-radius: 8px; border: 2px solid var(--ink); white-space: nowrap; }
 .plat.included { background: var(--lime); }
 .plat.rent { background: var(--sun); }
+.plat.cinema { background: var(--pink); }
 .plat.need_sub { background: var(--card); color: var(--muted); border-color: var(--soft); }
 .leaving { font-size: .75rem; color: var(--danger); font-weight: 900; }
 .tags { display: flex; flex-wrap: wrap; gap: 5px; }

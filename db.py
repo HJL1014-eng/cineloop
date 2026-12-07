@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS user_platforms (
 );
 CREATE TABLE IF NOT EXISTS titles (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    title TEXT NOT NULL, year INTEGER, kind TEXT, genres TEXT,
+    title TEXT NOT NULL, original TEXT, released TEXT, year INTEGER, kind TEXT, genres TEXT,
     director TEXT, cast_list TEXT, synopsis TEXT, hue INTEGER, minutes INTEGER
 );
 CREATE TABLE IF NOT EXISTS availability (
@@ -160,10 +160,10 @@ def _seed(conn: sqlite3.Connection) -> None:
     for t in S.TITLES:
         minutes = 115 if t["kind"] == "電影" else 540
         cur = conn.execute(
-            "INSERT INTO titles (title, year, kind, genres, director, cast_list, synopsis, hue, minutes)"
-            " VALUES (?,?,?,?,?,?,?,?,?)",
-            (t["title"], t["year"], t["kind"], t["genres"], t["director"], t["cast"],
-             t["synopsis"], t["hue"], minutes),
+            "INSERT INTO titles (title, original, released, year, kind, genres, director, cast_list, synopsis, hue, minutes)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (t["title"], t["original"], t["released"], int(t["released"][:4]), t["kind"], t["genres"], t["director"],
+             t["cast"], t["synopsis"], t["hue"], minutes),
         )
         tid = cur.lastrowid
         title_ids[t["title"]] = tid
@@ -196,37 +196,23 @@ def _seed(conn: sqlite3.Connection) -> None:
             (u, "status", title_ids[title], st, ts))
         return cur.lastrowid
 
-    def review(u, title, body, spoiler, hours_ago):
-        ts = (datetime.now(timezone.utc) - timedelta(hours=hours_ago)).isoformat(timespec="seconds")
-        r = conn.execute("INSERT INTO reviews (user_id, title_id, body, spoiler, created_at) VALUES (?,?,?,?,?)",
-                         (u, title_ids[title], body, spoiler, ts)).lastrowid
-        return conn.execute(
-            "INSERT INTO activities (user_id, kind, title_id, review_id, created_at) VALUES (?,?,?,?,?)",
-            (u, "review", title_ids[title], r, ts)).lastrowid
-
-    status(b, "最後一班列車", "done", 30)
-    status(b, "霧港追緝", "done", 26)
-    status(b, "暗網獵人", "watching", 5)
-    status(b, "深藍密室", "done", 50)
-    status(b, "無聲證人", "done", 70)
-    status(c, "深藍密室", "done", 40)
-    status(c, "鏡中人", "done", 20)
-    status(c, "霧港追緝", "watching", 8)
-    status(c, "機械之心", "want", 3)
-    status(a, "午夜便利店", "done", 60)
-    status(a, "甜點師的第七天", "want", 12)
-    r1 = review(b, "最後一班列車", "前二十分鐘就讓人坐不住，動作戲剪接一流，跨年夜看剛好！", 0, 29)
-    r2 = review(c, "深藍密室", "以為猜到兇手結果被打臉兩次，結局的反轉超乾淨。", 0, 39)
-    r3 = review(b, "霧港追緝", "原來記者的哥哥就是走私集團老大，最後一集他親手把哥哥送進去。", 1, 25)
-    review(c, "鏡中人", "不靠 Jump scare 的恐怖片，看完不敢照鏡子一週。", 0, 19)
-    for act, u, e in [(r1, a, "hype"), (r1, c, "hype"), (r2, a, "hype"), (r2, b, "hype"), (r3, a, "cry")]:
-        conn.execute("INSERT INTO reactions VALUES (?,?,?)", (act, u, e))
+    # 示範帳號只放追劇狀態，不替真實作品捏造評論；短評等待真實使用者發表
+    status(b, "哥吉拉-0.0", "done", 30)
+    status(b, "搶銀行先修班", "done", 26)
+    status(b, "魔戒：力量之戒 第三季", "watching", 5)
+    status(b, "銀翼殺手 2099", "want", 4)
+    status(c, "名偵探柯南 第30號殺人事件", "done", 40)
+    status(c, "ChiaroScuro", "watching", 20)
+    status(c, "The Devil's Plan 第三季", "watching", 8)
+    status(c, "晚窒息", "want", 3)
+    status(a, "聖誕驚奇夜", "want", 12)
+    status(a, "告別的年代", "done", 60)
 
     lid = conn.execute("INSERT INTO lists (name, owner_id, created_at) VALUES (?,?,?)",
-                       ("跨年夜驚悚片馬拉松", b, now())).lastrowid
+                       ("跨年夜看什麼？", b, now())).lastrowid
     for u in (a, b, c):
         conn.execute("INSERT INTO list_members VALUES (?,?)", (lid, u))
-    for t, u in [("最後一班列車", b), ("鏡中人", c), ("冰原倖存者", b)]:
+    for t, u in [("飢餓遊戲：黎明收割", b), ("晚窒息", c), ("聖誕驚奇夜", a)]:
         conn.execute("INSERT INTO list_items VALUES (?,?,?,?)", (lid, title_ids[t], u, now()))
     conn.execute("INSERT INTO list_comments (list_id, user_id, body, created_at) VALUES (?,?,?,?)",
-                 (lid, c, "鏡中人放最後壓軸，倒數完剛好嚇一跳 😂", now()))
+                 (lid, c, "大家投票一下，跨年夜要看哪一部？", now()))
