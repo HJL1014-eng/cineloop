@@ -5,6 +5,7 @@
 import os
 import re
 import secrets
+import threading
 import time
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
@@ -26,7 +27,20 @@ SESSION_DAYS = 14
 
 app = FastAPI(title="CineLoop 影聚 API")
 db.init_db()
-conn = db.connect()
+
+
+class _ThreadConn:
+    """每個執行緒各用一條 SQLite 連線，避免多個請求同時共用同一條連線而出錯。"""
+    _local = threading.local()
+
+    def __getattr__(self, name):
+        c = getattr(self._local, "c", None)
+        if c is None:
+            c = self._local.c = db.connect()
+        return getattr(c, name)
+
+
+conn = _ThreadConn()
 
 STATUS_LABEL = {"want": "準備開追", "watching": "追劇中", "done": "已完食"}
 EMOJIS = {"hype": "🔥 狂推", "avoid": "💣 避雷", "cry": "😭 哭爆"}

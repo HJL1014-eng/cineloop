@@ -38,7 +38,7 @@ function toast(msg) {
   toast._t = setTimeout(() => (t.hidden = true), 2400);
 }
 function posterBg(hue) {
-  return `background: linear-gradient(160deg, hsl(${hue} 70% 48%), hsl(${(hue + 40) % 360} 60% 16%));`;
+  return `background: linear-gradient(150deg, hsl(${hue} 85% 62%), hsl(${(hue + 35) % 360} 75% 40%));`;
 }
 function timeAgo(iso) {
   const s = (Date.now() - new Date(iso).getTime()) / 1000;
@@ -326,19 +326,24 @@ async function viewHome() {
       <section class="section"><div class="section-head"><h2>為你推薦</h2><span class="muted small">與你品味相近的使用者也在看</span></div>${grid(r.for_you.slice(0, 6))}</section>
       ${r.friends_trending.length ? `<section class="section"><div class="section-head"><h2>好友圈熱議中 🔥</h2><span class="muted small">最近 7 天好友討論度上升</span></div>${grid(r.friends_trending.slice(0, 6))}</section>` : ""}`;
   }
+  const stickers = top.slice(0, 3).map((a, i) => `
+      <div class="sticker s${i + 1} float pop p${i + 1}" data-title="${a.title_id}">
+        <div class="who"><span class="avatar">${esc(a.avatar)}</span>${esc(a.display_name)}</div>
+        <div class="what">評《<b>${esc(a.title)}</b>》：「${esc(a.body)}」</div>
+        <span class="hype">🔥 狂推 ${a.reactions.hype || 0}</span>
+      </div>`).join("");
   view.innerHTML = `
     <section class="hero">
-      <h1>不用再一個一個 App 翻了。</h1>
-      <p>一個入口搜尋 Netflix、Disney+、HBO GO、friDay 影音、KKTV 等平台，馬上知道哪部片你已經能看、哪裡要租、什麼時候下架。</p>
-      <form class="searchbar" id="hero-search">
-        <input class="input" name="q" placeholder="輸入片名、演員或導演…" autocomplete="off">
-        <button class="btn primary">搜尋</button>
-      </form>
-      <div class="stats">
-        <div><b>1 鍵</b><span>跨平台影視搜尋</span></div>
-        <div><b>${state.platforms.length}+</b><span>串接國內外 OTT 平台</span></div>
-        <div><b>0 門檻</b><span>統一的追劇清單</span></div>
+      <div>
+        <h1 class="pop">別再<span class="strike">切 5 個 App</span><br>找一部劇了，<br><span class="hl">一起追</span>就好。</h1>
+        <p class="pop p1">搜一次就知道哪個平台能看、哪裡要租、什麼時候下架。再看看朋友在追什麼、哪部被狂推、哪部要避雷。</p>
+        <form class="searchbar pop p2" id="hero-search">
+          <input class="input" name="q" placeholder="輸入片名、演員或導演…" autocomplete="off">
+          <button class="btn primary">搜尋</button>
+        </form>
+        <div class="hero-plats pop p3">${state.platforms.map((p) => `<span>${esc(p.name)}</span>`).join("")}</div>
       </div>
+      <div class="hero-stack">${stickers}</div>
     </section>
     ${ad}
     ${rec}
