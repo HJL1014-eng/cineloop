@@ -2,6 +2,7 @@
 
 啟動：uvicorn main:app --reload
 """
+import hashlib
 import os
 import re
 import secrets
@@ -17,6 +18,8 @@ from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 import db
+import mailer
+import tmdb
 from payments import PLANS, gateway
 from security import hash_password, new_token, verify_password
 
@@ -27,6 +30,7 @@ SESSION_DAYS = 14
 
 app = FastAPI(title="CineLoop 影聚 API")
 db.init_db()
+tmdb.sync_in_background()   # 有設定 TMDB_API_KEY 才會執行，否則使用設計款海報
 
 
 class _ThreadConn:
@@ -41,6 +45,35 @@ class _ThreadConn:
 
 
 conn = _ThreadConn()
+
+# ---------------------------------------------------------------- 安全性 HTTP 標頭
+# 防點擊劫持、MIME 嗅探，並用 CSP 限制只能載入本站 script（降低 XSS 風險）。
+# 'sha256-…' 是 index.html 裡「深色模式」那段內嵌腳本的雜湊；改了那段腳本要重新計算。
+INLINE_THEME_HASH = "sha256-a4WuHmeCgk8Wi9HoGWZaQ4AGkWPnUB+PhQoZZTr9O6Y="
+CSP = ("default-src 'self'; "
+       f"script-src 'self' '{INLINE_THEME_HASH}'; "
+       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+       "font-src 'self' https://fonts.gstatic.com; "
+       "img-src 'self' data: https://image.tmdb.org; "
+       "connect-src 'self'; worker-src 'self'; manifest-src 'self'; "
+       "frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    h = response.headers
+    h.setdefault("X-Content-Type-Options", "nosniff")
+    h.setdefault("X-Frame-Options", "DENY")
+    h.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    h.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if not request.url.path.startswith(("/docs", "/redoc", "/openapi")):   # Swagger 文件頁需要外部 CDN
+        h.setdefault("Content-Security-Policy", CSP)
+    if SECURE_COOKIE:
+        h.setdefault("Strict-Transport-Security", "max-age=31536000")
+    if request.url.path.startswith("/api/"):
+        h.setdefault("Cache-Control", "no-store")   # 個人資料不要被瀏覽器或代理伺服器快取
+    return response
 
 STATUS_LABEL = {"want": "準備開追", "watching": "追劇中", "done": "已完食"}
 EMOJIS = {"hype": "🔥 狂推", "avoid": "💣 避雷", "cry": "😭 哭爆"}
@@ -80,6 +113,19 @@ def public_user(u):
     return {k: u[k] for k in ("id", "username", "display_name", "avatar")}
 
 
+REFERRAL_DAYS = 7   # 推薦好友：雙方各送 7 天 Pro
+REFERRAL_MAX_REWARDS = 10   # 每位邀請人最多領 10 次獎勵，防止開假帳號刷 Pro
+
+
+def extend_pro(uid: int, days: int) -> str:
+    """延長 Pro 會員期限（還在有效期內就從到期日往後加，否則從現在開始算）。不會 commit。"""
+    u = one("SELECT plan, pro_until FROM users WHERE id=?", uid)
+    base = u["pro_until"] if u and u["plan"] == "pro" and u["pro_until"] and u["pro_until"] > db.now() else db.now()
+    until = (datetime.fromisoformat(base) + timedelta(days=days)).isoformat(timespec="seconds")
+    conn.execute("UPDATE users SET plan='pro', pro_until=? WHERE id=?", (until, uid))
+    return until
+
+
 # 簡單的登入嘗試限制（防暴力破解）；多台主機部署時應改用 Redis
 _attempts: dict[str, list[float]] = defaultdict(list)
 
@@ -93,10 +139,28 @@ def rate_limit(key: str, limit=8, window=300):
 
 
 # ---------------------------------------------------------------- 帳號
+EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+
+
+def clean_email(raw: Optional[str]) -> Optional[str]:
+    e = (raw or "").strip().lower()
+    if not e:
+        return None
+    if len(e) > 254 or not EMAIL_RE.fullmatch(e):
+        raise HTTPException(400, "Email 格式不正確")
+    return e
+
+
+def email_taken(email: Optional[str], except_uid: int = 0) -> bool:
+    return bool(email and one("SELECT id FROM users WHERE email=? AND id != ?", email, except_uid))
+
+
 class RegisterIn(BaseModel):
     username: str = Field(min_length=3, max_length=20)
     password: str = Field(min_length=8, max_length=128)
     display_name: str = Field(min_length=1, max_length=30)
+    email: Optional[str] = Field(default=None, max_length=254)
+    ref: Optional[str] = Field(default=None, max_length=12)   # 好友的邀請碼（選填）
 
 
 class LoginIn(BaseModel):
@@ -107,6 +171,7 @@ class LoginIn(BaseModel):
 def _start_session(response: Response, user_id: int):
     token = new_token()
     exp = (datetime.now(timezone.utc) + timedelta(days=SESSION_DAYS)).isoformat(timespec="seconds")
+    conn.execute("DELETE FROM sessions WHERE expires_at < ?", (db.now(),))   # 順便清掉過期的 session
     conn.execute("INSERT INTO sessions VALUES (?,?,?)", (token, user_id, exp))
     conn.commit()
     response.set_cookie(COOKIE, token, httponly=True, samesite="lax", secure=SECURE_COOKIE,
@@ -120,12 +185,29 @@ def register(body: RegisterIn, response: Response, request: Request):
         raise HTTPException(400, "帳號只能使用英數字與底線")
     if one("SELECT id FROM users WHERE username = ?", body.username.lower()):
         raise HTTPException(409, "這個帳號已經有人使用")
+    email = clean_email(body.email)
+    if email_taken(email):
+        raise HTTPException(409, "這個 Email 已經綁定其他帳號")
+    inviter = None
+    if body.ref and body.ref.strip():
+        inviter = one("SELECT id FROM users WHERE referral_code=?", body.ref.strip().upper())
+        if not inviter:
+            raise HTTPException(400, "邀請碼不存在，請確認後再試（也可以留空）")
     cur = conn.execute(
-        "INSERT INTO users (username, display_name, avatar, pw_hash, created_at) VALUES (?,?,?,?,?)",
-        (body.username.lower(), body.display_name.strip(), "🍿", hash_password(body.password), db.now()))
+        "INSERT INTO users (username, display_name, avatar, pw_hash, email, referral_code, referred_by, created_at) "
+        "VALUES (?,?,?,?,?,?,?,?)",
+        (body.username.lower(), body.display_name.strip(), "🍿", hash_password(body.password), email,
+         db.new_referral_code(conn), inviter["id"] if inviter else None, db.now()))
+    uid = cur.lastrowid
+    if inviter:   # 推薦好友：新會員一定拿到獎勵；邀請人最多領 REFERRAL_MAX_REWARDS 次
+        extend_pro(uid, REFERRAL_DAYS)
+        earned = one("SELECT COUNT(*) n FROM users WHERE referred_by=? AND referral_rewarded=1", inviter["id"])["n"]
+        if earned < REFERRAL_MAX_REWARDS:
+            extend_pro(inviter["id"], REFERRAL_DAYS)
+            conn.execute("UPDATE users SET referral_rewarded=1 WHERE id=?", (uid,))
     conn.commit()
-    _start_session(response, cur.lastrowid)
-    return {"ok": True}
+    _start_session(response, uid)
+    return {"ok": True, "referral_bonus": REFERRAL_DAYS if inviter else 0}
 
 
 @app.post("/api/login")
@@ -155,7 +237,119 @@ def me(request: Request):
         return {"user": None}
     plats = [r["platform"] for r in rows("SELECT platform FROM user_platforms WHERE user_id=?", u["id"])]
     return {"user": {**public_user(u), "plan": u["plan"], "pro_until": u["pro_until"], "platforms": plats,
-                     "badges": badges(u["id"])}}
+                     "email": u["email"], "badges": badges(u["id"]), "referral_code": u["referral_code"],
+                     "referrals": one("SELECT COUNT(*) n FROM users WHERE referred_by=?", u["id"])["n"],
+                     "referral_rewards": one("SELECT COUNT(*) n FROM users WHERE referred_by=? AND referral_rewarded=1",
+                                             u["id"])["n"],
+                     "referral_max": REFERRAL_MAX_REWARDS,
+                     "referral_days": REFERRAL_DAYS}}
+
+
+# ---------------------------------------------------------------- 忘記密碼／修改密碼
+RESET_MINUTES = 30
+
+
+def _hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _site_url(request: Request) -> str:
+    """重設連結要用的網站網址：優先用環境變數 SITE_URL，否則從請求推算（Render 在代理後面，要看 X-Forwarded-Proto）。"""
+    site = os.environ.get("SITE_URL", "").rstrip("/")
+    if site:
+        return site
+    proto = request.headers.get("x-forwarded-proto", request.url.scheme)
+    return f"{proto}://{request.url.netloc}"
+
+
+class ForgotIn(BaseModel):
+    account: str = Field(min_length=1, max_length=254)   # 帳號或 Email
+
+
+@app.post("/api/password/forgot")
+def forgot_password(body: ForgotIn, request: Request):
+    """寄出重設密碼連結。不論帳號是否存在都回傳同樣的訊息，避免被拿來探測誰有註冊。"""
+    rate_limit("forgot:" + (request.client.host if request.client else "?"), limit=5, window=900)
+    key = body.account.strip().lower().lstrip("@")
+    rate_limit("forgot-acct:" + key, limit=3, window=900)
+    u = one("SELECT * FROM users WHERE username = ? OR email = ?", key, key)
+    if u and u["email"]:
+        token = new_token()
+        exp = (datetime.now(timezone.utc) + timedelta(minutes=RESET_MINUTES)).isoformat(timespec="seconds")
+        conn.execute("DELETE FROM password_resets WHERE user_id=? OR expires_at < ?", (u["id"], db.now()))
+        conn.execute("INSERT INTO password_resets (token_hash, user_id, expires_at) VALUES (?,?,?)",
+                     (_hash_token(token), u["id"], exp))
+        conn.commit()
+        link = f"{_site_url(request)}/#/reset?token={token}"
+        mailer.send(u["email"], "CineLoop 影聚｜重設密碼",
+                    f"{u['display_name']} 你好：\n\n我們收到重設 CineLoop 帳號 @{u['username']} 密碼的申請。\n"
+                    f"請在 {RESET_MINUTES} 分鐘內點擊以下連結設定新密碼（連結只能使用一次）：\n\n{link}\n\n"
+                    "如果這不是你本人申請的，請忽略這封信，你的密碼不會被更改。\n\n— CineLoop 影聚")
+    return {"ok": True, "message": f"如果這個帳號有綁定 Email，重設連結已經寄出，請在 {RESET_MINUTES} 分鐘內完成設定。"}
+
+
+def _valid_reset(token: str) -> Optional[dict]:
+    return one("SELECT * FROM password_resets WHERE token_hash=? AND used_at IS NULL AND expires_at > ?",
+               _hash_token(token), db.now())
+
+
+@app.get("/api/password/reset/check")
+def check_reset(token: str = ""):
+    r = _valid_reset(token) if token else None
+    if not r:
+        return {"valid": False}
+    u = one("SELECT username FROM users WHERE id=?", r["user_id"])
+    return {"valid": True, "username": u["username"] if u else ""}
+
+
+class ResetIn(BaseModel):
+    token: str = Field(min_length=10, max_length=200)
+    password: str = Field(min_length=8, max_length=128)
+
+
+@app.post("/api/password/reset")
+def reset_password(body: ResetIn, response: Response, request: Request):
+    rate_limit("reset:" + (request.client.host if request.client else "?"), limit=10, window=900)
+    r = _valid_reset(body.token)
+    if not r:
+        raise HTTPException(400, "連結已失效或已使用過，請重新申請忘記密碼")
+    conn.execute("UPDATE users SET pw_hash=? WHERE id=?", (hash_password(body.password), r["user_id"]))
+    conn.execute("UPDATE password_resets SET used_at=? WHERE token_hash=?", (db.now(), r["token_hash"]))
+    conn.execute("DELETE FROM sessions WHERE user_id=?", (r["user_id"],))   # 其他裝置全部登出
+    conn.commit()
+    _start_session(response, r["user_id"])
+    return {"ok": True}
+
+
+class ChangePasswordIn(BaseModel):
+    current: str = Field(max_length=128)
+    new: str = Field(min_length=8, max_length=128)
+
+
+@app.post("/api/me/password")
+def change_password(body: ChangePasswordIn, request: Request, u=Depends(require_user)):
+    rate_limit("chpw:" + str(u["id"]), limit=5, window=900)
+    if not verify_password(body.current, u["pw_hash"]):
+        raise HTTPException(400, "目前的密碼不正確")
+    conn.execute("UPDATE users SET pw_hash=? WHERE id=?", (hash_password(body.new), u["id"]))
+    # 保留目前這個裝置的登入，其他裝置全部登出
+    conn.execute("DELETE FROM sessions WHERE user_id=? AND token != ?", (u["id"], request.cookies.get(COOKIE, "")))
+    conn.commit()
+    return {"ok": True}
+
+
+class EmailIn(BaseModel):
+    email: str = Field(max_length=254)
+
+
+@app.put("/api/me/email")
+def set_email(body: EmailIn, u=Depends(require_user)):
+    email = clean_email(body.email)
+    if email_taken(email, u["id"]):
+        raise HTTPException(409, "這個 Email 已經綁定其他帳號")
+    conn.execute("UPDATE users SET email=? WHERE id=?", (email, u["id"]))
+    conn.commit()
+    return {"ok": True, "email": email}
 
 
 class PlatformsIn(BaseModel):
@@ -170,6 +364,12 @@ def set_platforms(body: PlatformsIn, u=Depends(require_user)):
         conn.execute("INSERT INTO user_platforms VALUES (?,?)", (u["id"], p))
     conn.commit()
     return {"ok": True}
+
+
+@app.get("/api/config")
+def config():
+    """前端需要知道的設定（不含任何金鑰）。"""
+    return {"tmdb": tmdb.enabled(), "tmdb_img": tmdb.IMG, "mail": mailer.configured()}
 
 
 @app.get("/api/platforms")
@@ -207,7 +407,11 @@ def enrich(titles: list[dict], user: Optional[dict]) -> list[dict]:
     for r in rows(f"SELECT title_id, tag, COUNT(*) n FROM tags WHERE title_id IN ({q}) "
                   f"GROUP BY title_id, tag ORDER BY n DESC", *ids):
         tags[r["title_id"]].append(r["tag"])
+    rating = {r["title_id"]: r for r in rows(
+        f"SELECT title_id, ROUND(AVG(stars), 1) avg, COUNT(*) n FROM ratings WHERE title_id IN ({q}) GROUP BY title_id", *ids)}
     for t in titles:
+        t["rating_avg"] = rating[t["id"]]["avg"] if t["id"] in rating else None
+        t["rating_count"] = rating[t["id"]]["n"] if t["id"] in rating else 0
         order = {"included": 0, "cinema": 1, "rent": 2, "need_sub": 3}
         t["availability"] = sorted(avail[t["id"]], key=lambda a: order[a["state"]])
         t["tags"] = tags[t["id"]][:4]
@@ -216,8 +420,23 @@ def enrich(titles: list[dict], user: Optional[dict]) -> list[dict]:
     return titles
 
 
+SORTS = {
+    "new": "t.released DESC, t.id",
+    # 熱門度：追劇清單人數 + 近 30 天動態數
+    "popular": "(SELECT COUNT(*) FROM watch w WHERE w.title_id=t.id) + "
+               "(SELECT COUNT(*) FROM activities a WHERE a.title_id=t.id AND a.created_at > ?) DESC, t.released DESC",
+    # 評分：有評分的排前面，平均星數高→低，同分時評分人數多的優先
+    "rating": "(SELECT AVG(stars) FROM ratings r WHERE r.title_id=t.id) IS NULL, "
+              "(SELECT AVG(stars) FROM ratings r WHERE r.title_id=t.id) DESC, "
+              "(SELECT COUNT(*) FROM ratings r WHERE r.title_id=t.id) DESC, t.released DESC",
+    "leaving": "(SELECT MIN(leaving_on) FROM availability v WHERE v.title_id=t.id) IS NULL, "
+               "(SELECT MIN(leaving_on) FROM availability v WHERE v.title_id=t.id), t.released DESC",
+}
+
+
 @app.get("/api/search")
-def search(request: Request, q: str = "", tag: str = "", platform: str = "", mine: bool = False):
+def search(request: Request, q: str = "", tag: str = "", platform: str = "", mine: bool = False,
+           sort: str = "new"):
     u = current_user(request)
     sql = "SELECT DISTINCT t.* FROM titles t"
     where, args = [], []
@@ -234,7 +453,10 @@ def search(request: Request, q: str = "", tag: str = "", platform: str = "", min
         args.append(platform)
     if where:
         sql += " WHERE " + " AND ".join(where)
-    sql += " ORDER BY t.released DESC, t.id"
+    sort = sort if sort in SORTS else "new"
+    sql += " ORDER BY " + SORTS[sort]   # 只會用到上面固定的排序字串，不會拼接使用者輸入
+    if sort == "popular":
+        args.append((datetime.now(timezone.utc) - timedelta(days=30)).isoformat(timespec="seconds"))
     res = enrich(rows(sql, *args), u)
     if mine and u:
         res = [t for t in res if t["watchable_now"]]
@@ -259,7 +481,41 @@ def title_detail(tid: int, request: Request):
         "FROM reviews r JOIN users u ON u.id=r.user_id WHERE r.title_id=? ORDER BY r.created_at DESC", tid)
     t["stats"] = {s: one("SELECT COUNT(*) n FROM watch WHERE title_id=? AND status=?", tid, s)["n"]
                   for s in STATUS_LABEL}
+    mine = one("SELECT stars FROM ratings WHERE user_id=? AND title_id=?", u["id"], tid) if u else None
+    t["my_rating"] = mine["stars"] if mine else 0
+    t["rating_dist"] = {str(n): 0 for n in range(1, 6)}
+    for r in rows("SELECT stars, COUNT(*) n FROM ratings WHERE title_id=? GROUP BY stars", tid):
+        t["rating_dist"][str(r["stars"])] = r["n"]
     return t
+
+
+class RatingIn(BaseModel):
+    stars: int = Field(ge=0, le=5)   # 0 = 取消評分
+
+
+@app.post("/api/titles/{tid}/rating")
+def rate(tid: int, body: RatingIn, u=Depends(require_user)):
+    """星等評分：只接受真實使用者的評分，示範資料不放假評分。"""
+    if not one("SELECT id FROM titles WHERE id=?", tid):
+        raise HTTPException(404, "找不到這部作品")
+    if body.stars == 0:
+        conn.execute("DELETE FROM ratings WHERE user_id=? AND title_id=?", (u["id"], tid))
+    else:
+        conn.execute("INSERT OR REPLACE INTO ratings VALUES (?,?,?,?)", (u["id"], tid, body.stars, db.now()))
+    conn.commit()
+    return {"ok": True}
+
+
+@app.get("/api/suggest")
+def suggest(q: str = ""):
+    """搜尋自動完成：片名、原名、演員、導演開頭或包含關鍵字的前 6 筆。"""
+    q = q.strip()
+    if not q:
+        return []
+    like = f"%{q}%"
+    return rows("SELECT id, title, original, year, kind, hue, poster FROM titles "
+                "WHERE title LIKE ? OR original LIKE ? OR cast_list LIKE ? OR director LIKE ? "
+                "ORDER BY (title LIKE ?) DESC, released DESC LIMIT 6", like, like, like, like, f"{q}%")
 
 
 class StatusIn(BaseModel):
@@ -334,7 +590,7 @@ def _attach_activity(acts, u):
     return acts
 
 
-ACT_SQL = ("SELECT a.id, a.kind, a.status, a.created_at, a.title_id, t.title, t.hue, t.kind AS title_kind, "
+ACT_SQL = ("SELECT a.id, a.kind, a.status, a.created_at, a.title_id, t.title, t.hue, t.poster, t.kind AS title_kind, "
            "r.body, r.spoiler, u.username, u.display_name, u.avatar "
            "FROM activities a JOIN users u ON u.id=a.user_id JOIN titles t ON t.id=a.title_id "
            "LEFT JOIN reviews r ON r.id=a.review_id ")
@@ -356,6 +612,88 @@ def top_reviews(request: Request):
     return _attach_activity(acts, current_user(request))
 
 
+@app.delete("/api/reviews/{rid}")
+def delete_review(rid: int, u=Depends(require_user)):
+    """刪除自己的短評（動態牆上的對應動態與互動會一起刪除）。"""
+    r = one("SELECT user_id FROM reviews WHERE id=?", rid)
+    if not r:
+        raise HTTPException(404, "找不到短評")
+    if r["user_id"] != u["id"]:
+        raise HTTPException(403, "只能刪除自己的短評")
+    conn.execute("DELETE FROM reactions WHERE activity_id IN (SELECT id FROM activities WHERE review_id=?)", (rid,))
+    conn.execute("DELETE FROM activities WHERE review_id=?", (rid,))
+    conn.execute("DELETE FROM reviews WHERE id=?", (rid,))
+    conn.commit()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- 通知中心（移植自 A）
+@app.get("/api/notifications")
+def notifications(u=Depends(require_user)):
+    """即時計算的通知（不另存資料表）：
+       1) 追劇清單裡的作品 7 天內要下架  2) 別人對你的動態按了互動
+       3) 你參與的共編片單有新留言       4) 有人用你的邀請碼加入  5) Pro 會員 7 天內到期"""
+    items = []
+    today = date.today()
+    week_ago = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(timespec="seconds")
+
+    for r in rows("SELECT t.id, t.title, w.status, a.leaving_on, p.name FROM watch w "
+                  "JOIN titles t ON t.id=w.title_id JOIN availability a ON a.title_id=t.id "
+                  "JOIN platforms p ON p.code=a.platform "
+                  "WHERE w.user_id=? AND w.status IN ('want','watching') AND a.leaving_on IS NOT NULL "
+                  "ORDER BY a.leaving_on", u["id"]):
+        days = (date.fromisoformat(r["leaving_on"]) - today).days
+        if 0 <= days <= 7:
+            ts = (date.fromisoformat(r["leaving_on"]) - timedelta(days=7)).isoformat() + "T00:00:00+00:00"
+            items.append({"kind": "leaving", "icon": "⏳", "title_id": r["id"], "created_at": ts,
+                          "text": f"《{r['title']}》{days} 天後從 {r['name']} 下架，還在你的「{STATUS_LABEL[r['status']]}」清單裡"})
+
+    for r in rows("SELECT x.emoji, x.created_at, a.title_id, t.title, a.kind, ru.display_name FROM reactions x "
+                  "JOIN activities a ON a.id=x.activity_id JOIN titles t ON t.id=a.title_id "
+                  "JOIN users ru ON ru.id=x.user_id "
+                  "WHERE a.user_id=? AND x.user_id != ? AND x.created_at > ? ORDER BY x.created_at DESC LIMIT 20",
+                  u["id"], u["id"], week_ago):
+        what = "短評" if r["kind"] == "review" else "動態"
+        items.append({"kind": "reaction", "icon": EMOJIS[r["emoji"]].split()[0], "title_id": r["title_id"],
+                      "created_at": r["created_at"],
+                      "text": f"{r['display_name']} 對你在《{r['title']}》的{what}按了「{EMOJIS[r['emoji']]}」"})
+
+    for r in rows("SELECT c.list_id, l.name, c.body, c.created_at, cu.display_name FROM list_comments c "
+                  "JOIN lists l ON l.id=c.list_id JOIN users cu ON cu.id=c.user_id "
+                  "JOIN list_members m ON m.list_id=c.list_id AND m.user_id=? "
+                  "WHERE c.user_id != ? AND c.created_at > ? ORDER BY c.id DESC LIMIT 10",
+                  u["id"], u["id"], week_ago):
+        items.append({"kind": "comment", "icon": "💬", "list_id": r["list_id"], "created_at": r["created_at"],
+                      "text": f"{r['display_name']} 在片單「{r['name']}」留言：{r['body'][:40]}"})
+
+    for r in rows("SELECT display_name, referral_rewarded, created_at FROM users "
+                  "WHERE referred_by=? AND created_at > ? ORDER BY created_at DESC", u["id"], week_ago):
+        reward = f"，你獲得 {REFERRAL_DAYS} 天 Pro 🎁" if r["referral_rewarded"] else "（邀請獎勵已達上限）"
+        items.append({"kind": "referral", "icon": "🎉", "created_at": r["created_at"],
+                      "text": f"{r['display_name']} 用你的邀請碼加入了 CineLoop{reward}"})
+
+    if u["plan"] == "pro" and u["pro_until"]:
+        secs = (datetime.fromisoformat(u["pro_until"]) - datetime.now(timezone.utc)).total_seconds()
+        left = -(-int(secs) // 86400)   # 無條件進位：剛拿到 7 天 Pro 要顯示「7 天」
+        if 0 <= left <= 7:
+            ts = (datetime.fromisoformat(u["pro_until"]) - timedelta(days=7)).isoformat(timespec="seconds")
+            items.append({"kind": "pro", "icon": "⭐", "created_at": ts,
+                          "text": f"你的 Pro 會員將在 {left} 天後到期，續訂就不會中斷無廣告體驗"})
+
+    items.sort(key=lambda x: x["created_at"], reverse=True)
+    seen = u.get("notif_seen_at") or ""
+    for it in items:
+        it["unread"] = it["created_at"] > seen
+    return {"items": items, "unread": sum(it["unread"] for it in items)}
+
+
+@app.post("/api/notifications/read")
+def notifications_read(u=Depends(require_user)):
+    conn.execute("UPDATE users SET notif_seen_at=? WHERE id=?", (db.now(), u["id"]))
+    conn.commit()
+    return {"ok": True}
+
+
 class ReactIn(BaseModel):
     emoji: str
 
@@ -368,7 +706,8 @@ def react(aid: int, body: ReactIn, u=Depends(require_user)):
     if cur and cur["emoji"] == body.emoji:
         conn.execute("DELETE FROM reactions WHERE activity_id=? AND user_id=?", (aid, u["id"]))
     else:
-        conn.execute("INSERT OR REPLACE INTO reactions VALUES (?,?,?)", (aid, u["id"], body.emoji))
+        conn.execute("INSERT OR REPLACE INTO reactions (activity_id, user_id, emoji, created_at) VALUES (?,?,?,?)",
+                     (aid, u["id"], body.emoji, db.now()))
     conn.commit()
     return {"ok": True}
 
@@ -470,12 +809,183 @@ def get_list(lid: int, u=Depends(require_user)):
     l = one("SELECT * FROM lists WHERE id=?", lid)
     l["members"] = rows("SELECT u.username, u.display_name, u.avatar FROM list_members m "
                         "JOIN users u ON u.id=m.user_id WHERE m.list_id=?", lid)
-    items = rows("SELECT t.*, u.display_name AS added_by_name FROM list_items i JOIN titles t ON t.id=i.title_id "
-                 "LEFT JOIN users u ON u.id=i.added_by WHERE i.list_id=? ORDER BY i.created_at", lid)
+    items = rows("SELECT t.*, u.display_name AS added_by_name, "
+                 "(SELECT COUNT(*) FROM list_votes v WHERE v.list_id=i.list_id AND v.title_id=i.title_id) votes, "
+                 "EXISTS(SELECT 1 FROM list_votes v WHERE v.list_id=i.list_id AND v.title_id=i.title_id AND v.user_id=?) my_vote "
+                 "FROM list_items i JOIN titles t ON t.id=i.title_id "
+                 "LEFT JOIN users u ON u.id=i.added_by WHERE i.list_id=? ORDER BY i.created_at", u["id"], lid)
     l["items"] = enrich(items, u)
     l["comments"] = rows("SELECT c.body, c.created_at, u.display_name, u.avatar FROM list_comments c "
                          "JOIN users u ON u.id=c.user_id WHERE c.list_id=? ORDER BY c.id", lid)
     return l
+
+
+@app.post("/api/lists/{lid}/items/{tid}/vote")
+def vote(lid: int, tid: int, u=Depends(require_user)):
+    """揪團投票：每人每部片一票，再按一次取消。"""
+    _member(lid, u["id"])
+    if not one("SELECT 1 FROM list_items WHERE list_id=? AND title_id=?", lid, tid):
+        raise HTTPException(404, "片單裡沒有這部作品")
+    if one("SELECT 1 FROM list_votes WHERE list_id=? AND title_id=? AND user_id=?", lid, tid, u["id"]):
+        conn.execute("DELETE FROM list_votes WHERE list_id=? AND title_id=? AND user_id=?", (lid, tid, u["id"]))
+    else:
+        conn.execute("INSERT INTO list_votes VALUES (?,?,?)", (lid, tid, u["id"]))
+    conn.commit()
+    return {"ok": True}
+
+
+class WatchDateIn(BaseModel):
+    watch_date: Optional[str] = Field(default=None, max_length=25)   # 例如 2026-12-31T21:00；空值 = 取消
+
+
+@app.put("/api/lists/{lid}/date")
+def set_watch_date(lid: int, body: WatchDateIn, u=Depends(require_user)):
+    _member(lid, u["id"])
+    d = (body.watch_date or "").strip() or None
+    if d:
+        try:
+            datetime.fromisoformat(d)
+        except ValueError:
+            raise HTTPException(400, "日期格式不正確")
+    conn.execute("UPDATE lists SET watch_date=? WHERE id=?", (d, lid))
+    conn.commit()
+    return {"ok": True}
+
+
+@app.post("/api/lists/{lid}/share")
+def share_list(lid: int, u=Depends(require_user)):
+    """產生公開分享連結（沒登入的人也能看，但不能編輯）。"""
+    _member(lid, u["id"])
+    l = one("SELECT share_token FROM lists WHERE id=?", lid)
+    token = l["share_token"] or secrets.token_urlsafe(9)
+    conn.execute("UPDATE lists SET share_token=? WHERE id=?", (token, lid))
+    conn.commit()
+    return {"token": token}
+
+
+@app.delete("/api/lists/{lid}/share")
+def unshare_list(lid: int, u=Depends(require_user)):
+    _member(lid, u["id"])
+    conn.execute("UPDATE lists SET share_token=NULL WHERE id=?", (lid,))
+    conn.commit()
+    return {"ok": True}
+
+
+@app.get("/api/shared/{token}")
+def shared_list(token: str, request: Request):
+    l = one("SELECT id, name, watch_date FROM lists WHERE share_token=?", token) if token else None
+    if not l:
+        raise HTTPException(404, "這個分享連結已失效")
+    l["members"] = rows("SELECT u.username, u.display_name, u.avatar FROM list_members m "
+                        "JOIN users u ON u.id=m.user_id WHERE m.list_id=?", l["id"])
+    items = rows("SELECT t.*, (SELECT COUNT(*) FROM list_votes v WHERE v.list_id=i.list_id AND v.title_id=i.title_id) votes "
+                 "FROM list_items i JOIN titles t ON t.id=i.title_id WHERE i.list_id=? ORDER BY votes DESC, i.created_at",
+                 l["id"])
+    l["items"] = enrich(items, current_user(request))
+    del l["id"]
+    return l
+
+
+@app.get("/api/profile/{username}")
+def profile(username: str, request: Request):
+    """個人公開頁：追劇紀錄、徽章、短評（劇透短評維持遮罩）。"""
+    p = one("SELECT * FROM users WHERE username=?", username.lower())
+    if not p:
+        raise HTTPException(404, "找不到這位使用者")
+    me_ = current_user(request)
+    titles = rows("SELECT t.*, w.status AS their_status FROM watch w JOIN titles t ON t.id=w.title_id "
+                  "WHERE w.user_id=? ORDER BY w.updated_at DESC", p["id"])
+    enrich(titles, me_)
+    return {
+        "user": public_user(p),
+        "is_pro": p["plan"] == "pro",
+        "joined": p["created_at"][:10],
+        "followers": one("SELECT COUNT(*) n FROM follows WHERE followee=?", p["id"])["n"],
+        "following_count": one("SELECT COUNT(*) n FROM follows WHERE follower=?", p["id"])["n"],
+        "i_follow": bool(me_ and one("SELECT 1 FROM follows WHERE follower=? AND followee=?", me_["id"], p["id"])),
+        "is_me": bool(me_ and me_["id"] == p["id"]),
+        "titles": titles,
+        "badges": [b for b in badges(p["id"]) if b["earned"]],
+        "reviews": rows("SELECT r.body, r.spoiler, r.created_at, t.id title_id, t.title FROM reviews r "
+                        "JOIN titles t ON t.id=r.title_id WHERE r.user_id=? ORDER BY r.created_at DESC LIMIT 20", p["id"]),
+    }
+
+
+# ---------------------------------------------------------------- 最省訂閱組合計算
+def plan_savings(title_ids: list[int], owned: set[str]) -> dict:
+    """找出能看完所有想看作品、每月花費最少的訂閱組合。
+    每部片可以：被某個訂閱平台涵蓋，或單次租借（取最便宜的租借價）。院線片另外列出、不計入。
+    平台只有 7 個，所以直接試遍 2^7 = 128 種組合，保證找到最便宜的解。"""
+    plats = {p["code"]: p for p in rows("SELECT * FROM platforms WHERE code != 'cinema'")}
+    avail = defaultdict(list)
+    if title_ids:
+        q = ",".join("?" * len(title_ids))
+        for a in rows(f"SELECT * FROM availability WHERE title_id IN ({q})", *title_ids):
+            avail[a["title_id"]].append(a)
+    titles = {t["id"]: t for t in rows(
+        f"SELECT id, title, hue, poster FROM titles WHERE id IN ({','.join('?' * len(title_ids))})", *title_ids)} if title_ids else {}
+
+    watchable, cinema_only, unavailable = [], [], []
+    for tid in title_ids:
+        subs = {a["platform"] for a in avail[tid] if a["access"] == "sub" and a["platform"] in plats}
+        rents = [a for a in avail[tid] if a["access"] == "rent"]
+        if subs or rents:
+            watchable.append((tid, subs, min(rents, key=lambda a: a["price"]) if rents else None))
+        elif any(a["access"] == "cinema" for a in avail[tid]):
+            cinema_only.append(titles[tid])
+        else:
+            unavailable.append(titles[tid])
+
+    def cost_of(combo: set[str], allow_missing=False):
+        total, how, missing = sum(plats[c]["price"] for c in combo), [], 0
+        for tid, subs, rent in watchable:
+            covered = subs & combo
+            if covered:
+                how.append({"title_id": tid, "via": sorted(covered)[0], "kind": "sub", "price": 0})
+            elif rent:
+                total += rent["price"]
+                how.append({"title_id": tid, "via": rent["platform"], "kind": "rent", "price": rent["price"]})
+            elif allow_missing:
+                missing += 1
+            else:
+                return None, None
+        return (total, how, missing) if allow_missing else (total, how)
+
+    codes = sorted({c for _, subs, _ in watchable for c in subs})   # 只考慮有用的平台
+    best = None
+    for mask in range(1 << len(codes)):
+        combo = {codes[i] for i in range(len(codes)) if mask >> i & 1}
+        total, how = cost_of(combo)
+        if total is not None and (best is None or (total, len(combo)) < (best[0], len(best[1]))):
+            best = (total, combo, how)
+    total, combo, how = best if best else (0, set(), [])
+    # 維持現在的訂閱：這些平台的月費 + 看不到的片改用租借；租不到的算「看不到」
+    current, _, current_missing = cost_of({c for c in owned if c in plats}, allow_missing=True)
+    for h in how:
+        h["title"] = titles[h["title_id"]]["title"]
+        h["platform_name"] = plats[h["via"]]["name"] if h["via"] in plats else h["via"]
+    return {
+        "titles": len(title_ids),
+        "best_platforms": [{"code": c, "name": plats[c]["name"], "price": plats[c]["price"], "color": plats[c]["color"],
+                            "owned": c in owned} for c in sorted(combo, key=lambda c: -plats[c]["price"])],
+        "best_cost": total,
+        "rent_cost": sum(h["price"] for h in how),
+        "current_cost": current,
+        "current_missing": current_missing,
+        "save": current - total,
+        "cancel": [plats[c]["name"] for c in owned if c in plats and c not in combo],
+        "add": [plats[c]["name"] for c in combo if c not in owned],
+        "how": how,
+        "cinema_only": cinema_only,
+        "unavailable": unavailable,
+    }
+
+
+@app.get("/api/savings")
+def savings(u=Depends(require_user)):
+    ids = [r["title_id"] for r in rows("SELECT title_id FROM watch WHERE user_id=? AND status IN ('want','watching')", u["id"])]
+    owned = {r["platform"] for r in rows("SELECT platform FROM user_platforms WHERE user_id=?", u["id"])}
+    return plan_savings(ids, owned)
 
 
 class ListItemIn(BaseModel):
@@ -571,8 +1081,42 @@ def plans():
     return [{"code": k, **v} for k, v in PLANS.items()]
 
 
+REFUND_DAYS = 7   # 付款後 7 天內可以申請退款
+
+
+def apply_coupon(code: str, plan_code: str, u: dict) -> dict:
+    """檢查優惠碼並計算折扣，回傳 {code, description, discount, amount}；不合格就丟出 400。"""
+    plan = PLANS[plan_code]
+    c = one("SELECT * FROM coupons WHERE code=?", code.strip().upper())
+    if not c or not c["active"]:
+        raise HTTPException(400, "優惠碼不存在或已停用")
+    if c["expires_at"] and c["expires_at"] < db.now():
+        raise HTTPException(400, "優惠碼已過期")
+    if c["max_uses"] is not None and c["used"] >= c["max_uses"]:
+        raise HTTPException(400, "優惠碼已經被用完了")
+    if c["first_order_only"] and one("SELECT 1 FROM orders WHERE user_id=? AND status='paid'", u["id"]):
+        raise HTTPException(400, "這個優惠碼限首次訂閱使用")
+    if one("SELECT 1 FROM orders WHERE user_id=? AND coupon=? AND status='paid'", u["id"], c["code"]):
+        raise HTTPException(400, "你已經用過這個優惠碼了")
+    if c["kind"] == "percent":
+        discount = round(plan["amount"] * c["value"] / 100)
+    else:
+        discount = c["value"]
+    discount = max(0, min(discount, plan["amount"] - 1))   # 至少付 1 元，避免 0 元訂單
+    return {"code": c["code"], "description": c["description"], "discount": discount,
+            "amount": plan["amount"] - discount}
+
+
+@app.get("/api/coupons/check")
+def check_coupon(code: str, plan: str, u=Depends(require_user)):
+    if plan not in PLANS:
+        raise HTTPException(400, "方案不存在")
+    return apply_coupon(code, plan, u)
+
+
 class OrderIn(BaseModel):
     plan: str
+    coupon: Optional[str] = Field(default=None, max_length=30)
 
 
 @app.post("/api/orders")
@@ -580,12 +1124,17 @@ def create_order(body: OrderIn, u=Depends(require_user)):
     plan = PLANS.get(body.plan)
     if not plan:
         raise HTTPException(400, "方案不存在")
+    c = apply_coupon(body.coupon, body.plan, u) if body.coupon and body.coupon.strip() else None
+    amount = c["amount"] if c else plan["amount"]
     order_no = "CL" + datetime.now().strftime("%Y%m%d%H%M%S") + secrets.token_hex(2).upper()
-    conn.execute("INSERT INTO orders (order_no, user_id, plan, amount, status, created_at) VALUES (?,?,?,?,?,?)",
-                 (order_no, u["id"], body.plan, plan["amount"], "pending", db.now()))
+    conn.execute("INSERT INTO orders (order_no, user_id, plan, amount, original_amount, discount, coupon, status, created_at) "
+                 "VALUES (?,?,?,?,?,?,?,?,?)",
+                 (order_no, u["id"], body.plan, amount, plan["amount"], c["discount"] if c else 0,
+                  c["code"] if c else None, "pending", db.now()))
     conn.commit()
-    return {"order_no": order_no, "amount": plan["amount"], "plan_name": plan["name"],
-            "payment": gateway.create_payment(order_no, plan["amount"])}
+    return {"order_no": order_no, "amount": amount, "original_amount": plan["amount"],
+            "discount": c["discount"] if c else 0, "coupon": c, "plan_name": plan["name"],
+            "payment": gateway.create_payment(order_no, amount)}
 
 
 class PayIn(BaseModel):
@@ -599,25 +1148,65 @@ def pay(order_no: str, body: PayIn, u=Depends(require_user)):
         raise HTTPException(404, "訂單不存在")
     if o["status"] != "pending":
         raise HTTPException(400, "訂單狀態不可付款")
+    if o["coupon"]:   # 付款當下再檢查一次優惠碼（避免同時開兩張單重複使用）
+        apply_coupon(o["coupon"], o["plan"], u)
     ok, ref = gateway.charge(order_no, o["amount"], body.card)
     if not ok:
         raise HTTPException(402, ref)
-    days = PLANS[o["plan"]]["days"]
-    base = u["pro_until"] if u["plan"] == "pro" and u["pro_until"] and u["pro_until"] > db.now() else db.now()
-    until = (datetime.fromisoformat(base) + timedelta(days=days)).isoformat(timespec="seconds")
-    conn.execute("UPDATE orders SET status='paid', payment_ref=?, paid_at=? WHERE id=?", (ref, db.now(), o["id"]))
-    conn.execute("UPDATE users SET plan='pro', pro_until=? WHERE id=?", (until, u["id"]))
+    until = extend_pro(u["id"], PLANS[o["plan"]]["days"])
+    invoice = "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ") for _ in range(2)) + "-" + \
+        "".join(secrets.choice("0123456789") for _ in range(8))
+    conn.execute("UPDATE orders SET status='paid', payment_ref=?, paid_at=?, invoice_no=? WHERE id=?",
+                 (ref, db.now(), invoice, o["id"]))
+    if o["coupon"]:
+        conn.execute("UPDATE coupons SET used = used + 1 WHERE code=?", (o["coupon"],))
     conn.commit()
-    return {"ok": True, "pro_until": until, "payment_ref": ref}
+    return {"ok": True, "pro_until": until, "payment_ref": ref, "invoice_no": invoice}
+
+
+def _order_view(o: dict) -> dict:
+    o = dict(o)
+    o["plan_name"] = PLANS.get(o["plan"], {}).get("name", o["plan"])
+    o["days"] = PLANS.get(o["plan"], {}).get("days")
+    deadline = None
+    if o["paid_at"]:
+        deadline = (datetime.fromisoformat(o["paid_at"]) + timedelta(days=REFUND_DAYS)).isoformat(timespec="seconds")
+    o["refund_deadline"] = deadline
+    o["can_refund"] = bool(o["status"] == "paid" and not o["refund_status"] and deadline and deadline > db.now())
+    o["tax"] = round(o["amount"] - o["amount"] / 1.05)   # 內含 5% 營業稅
+    return o
+
+
+@app.get("/api/orders/{order_no}")
+def order_detail(order_no: str, u=Depends(require_user)):
+    o = one("SELECT * FROM orders WHERE order_no=? AND user_id=?", order_no, u["id"])
+    if not o:
+        raise HTTPException(404, "訂單不存在")
+    v = _order_view(o)
+    v["buyer"] = {"display_name": u["display_name"], "email": u["email"]}
+    return v
+
+
+class RefundIn(BaseModel):
+    reason: str = Field(min_length=2, max_length=200)
+
+
+@app.post("/api/orders/{order_no}/refund")
+def request_refund(order_no: str, body: RefundIn, u=Depends(require_user)):
+    o = one("SELECT * FROM orders WHERE order_no=? AND user_id=?", order_no, u["id"])
+    if not o:
+        raise HTTPException(404, "訂單不存在")
+    if not _order_view(o)["can_refund"]:
+        raise HTTPException(400, f"這筆訂單無法申請退款（只有付款後 {REFUND_DAYS} 天內、尚未申請過的訂單可以）")
+    conn.execute("UPDATE orders SET refund_status='requested', refund_reason=?, refund_at=? WHERE id=?",
+                 (body.reason.strip(), db.now(), o["id"]))
+    conn.commit()
+    return {"ok": True}
 
 
 @app.get("/api/orders")
 def my_orders(u=Depends(require_user)):
-    res = rows("SELECT order_no, plan, amount, status, payment_ref, created_at, paid_at FROM orders "
-               "WHERE user_id=? ORDER BY id DESC", u["id"])
-    for r in res:
-        r["plan_name"] = PLANS.get(r["plan"], {}).get("name", r["plan"])
-    return res
+    return [_order_view(o) for o in rows("SELECT * FROM orders WHERE user_id=? ORDER BY id DESC", u["id"])]
 
 
 @app.post("/api/subscription/cancel")
@@ -659,7 +1248,7 @@ def sponsored(request: Request):
         c = Counter(x for r in g for x in (r["genres"] or "").split(",") if x)
         genre = c.most_common(1)[0][0] if c else None
     t = one("SELECT * FROM titles WHERE genres LIKE ? ORDER BY RANDOM() LIMIT 1", f"%{genre or ''}%")
-    return {"title_id": t["id"], "title": t["title"], "hue": t["hue"],
+    return {"title_id": t["id"], "title": t["title"], "hue": t["hue"], "poster": t["poster"],
             "text": f"喜歡{genre}嗎？推薦你看《{t['title']}》" if genre else f"本週推薦：《{t['title']}》"}
 
 
@@ -667,7 +1256,7 @@ def sponsored(request: Request):
 def go(tid: int, platform: str, request: Request):
     """導流分潤（CPA）：記錄點擊後轉址到串流平台。正式版可在網址加上聯盟追蹤參數。"""
     p = one("SELECT url FROM platforms WHERE code=?", platform)
-    if not p:
+    if not p or not one("SELECT id FROM titles WHERE id=?", tid):
         raise HTTPException(404)
     u = current_user(request)
     conn.execute("INSERT INTO clicks (user_id, title_id, platform, created_at) VALUES (?,?,?,?)",
@@ -740,18 +1329,221 @@ def admin_stats():
             "JOIN users u ON u.id=o.user_id ORDER BY o.id DESC LIMIT 20"),
         "recent_users": rows(
             "SELECT username, display_name, plan, created_at FROM users ORDER BY id DESC LIMIT 20"),
+        "refunded": one("SELECT COUNT(*) n, COALESCE(SUM(amount),0) total FROM orders WHERE status='refunded'"),
+        "discount_total": one("SELECT COALESCE(SUM(discount),0) n FROM orders WHERE status='paid'")["n"],
+        "referrals": one("SELECT COUNT(*) n FROM users WHERE referred_by IS NOT NULL")["n"],
+        "ratings": one("SELECT COUNT(*) n FROM ratings")["n"],
+        "arpu": round(revenue["total"] / max(1, one("SELECT COUNT(*) n FROM users")["n"]), 1),   # 每位會員平均營收
+        "top_referrers": rows(
+            "SELECT i.username, i.display_name, COUNT(*) n FROM users x JOIN users i ON i.id=x.referred_by "
+            "GROUP BY x.referred_by ORDER BY n DESC LIMIT 5"),
+        # 優惠碼成效：用了幾次、總共折了多少、帶來多少營收
+        "coupon_stats": rows(
+            "SELECT c.code, c.description, c.max_uses, c.active, "
+            "(SELECT COUNT(*) FROM orders o WHERE o.coupon=c.code AND o.status IN ('paid','refunded')) used, "
+            "(SELECT COALESCE(SUM(o.discount),0) FROM orders o WHERE o.coupon=c.code AND o.status='paid') discount_total, "
+            "(SELECT COALESCE(SUM(o.amount),0) FROM orders o WHERE o.coupon=c.code AND o.status='paid') revenue "
+            "FROM coupons c ORDER BY used DESC, c.code"),
+        # 轉換漏斗：註冊 → 設定訂閱平台 → 加入追劇清單 → 點擊導流 → 付費
+        "funnel": [
+            {"step": "註冊會員", "n": one("SELECT COUNT(*) n FROM users")["n"]},
+            {"step": "設定訂閱平台", "n": one("SELECT COUNT(DISTINCT user_id) n FROM user_platforms")["n"]},
+            {"step": "建立追劇清單", "n": one("SELECT COUNT(DISTINCT user_id) n FROM watch")["n"]},
+            {"step": "點擊導流", "n": one("SELECT COUNT(DISTINCT user_id) n FROM clicks WHERE user_id IS NOT NULL")["n"]},
+            {"step": "付費 Pro", "n": one("SELECT COUNT(DISTINCT user_id) n FROM orders WHERE status IN ('paid','refunded')")["n"]},
+        ],
+        "daily": _daily_stats(30),
+        "coupons": rows("SELECT * FROM coupons ORDER BY created_at DESC"),
+        "refund_requests": rows(
+            "SELECT o.order_no, u.username, o.plan, o.amount, o.paid_at, o.refund_reason, o.refund_at FROM orders o "
+            "JOIN users u ON u.id=o.user_id WHERE o.refund_status='requested' ORDER BY o.refund_at"),
     }
 
 
+def _daily_stats(days: int) -> list[dict]:
+    """最近 N 天每天的營收、訂單數、新會員數（台灣時間）。"""
+    tz = timezone(timedelta(hours=8))
+    today = datetime.now(tz).date()
+    out = {(today - timedelta(days=i)).isoformat(): {"revenue": 0, "orders": 0, "signups": 0} for i in range(days)}
+
+    def day(iso):
+        return datetime.fromisoformat(iso).astimezone(tz).date().isoformat()
+    for o in rows("SELECT amount, paid_at FROM orders WHERE status='paid' AND paid_at IS NOT NULL"):
+        d = day(o["paid_at"])
+        if d in out:
+            out[d]["revenue"] += o["amount"]
+            out[d]["orders"] += 1
+    for u in rows("SELECT created_at FROM users"):
+        d = day(u["created_at"])
+        if d in out:
+            out[d]["signups"] += 1
+    return [{"date": d, **v} for d, v in sorted(out.items())]
+
+
+@app.get("/api/admin/orders.csv", dependencies=[Depends(require_admin)])
+def export_orders():
+    """訂單匯出 CSV（加 BOM，Excel 打開中文不會亂碼）。"""
+    import csv
+    import io
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["訂單編號", "會員", "方案", "原價", "折扣", "優惠碼", "實付", "狀態", "退款", "發票號碼", "建立時間", "付款時間"])
+    for o in rows("SELECT o.*, u.username FROM orders o JOIN users u ON u.id=o.user_id ORDER BY o.id"):
+        w.writerow([o["order_no"], o["username"], PLANS.get(o["plan"], {}).get("name", o["plan"]),
+                    o["original_amount"] or o["amount"], o["discount"], o["coupon"] or "", o["amount"], o["status"],
+                    o["refund_status"] or "", o["invoice_no"] or "", o["created_at"], o["paid_at"] or ""])
+    return Response("\ufeff" + buf.getvalue(), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": "attachment; filename=cineloop-orders.csv"})
+
+
+class CouponIn(BaseModel):
+    code: str = Field(min_length=3, max_length=20)
+    description: str = Field(min_length=1, max_length=60)
+    kind: str                       # percent / amount
+    value: int = Field(ge=1, le=10000)
+    max_uses: Optional[int] = Field(default=None, ge=1)
+    first_order_only: bool = False
+    expires_at: Optional[str] = None
+
+
+@app.post("/api/admin/coupons", dependencies=[Depends(require_admin)])
+def create_coupon(body: CouponIn):
+    code = body.code.strip().upper()
+    if not re.fullmatch(r"[A-Z0-9_-]+", code):
+        raise HTTPException(400, "優惠碼只能用英文、數字、底線、減號")
+    if body.kind not in ("percent", "amount") or (body.kind == "percent" and body.value > 100):
+        raise HTTPException(400, "折扣設定不正確")
+    if one("SELECT 1 FROM coupons WHERE code=?", code):
+        raise HTTPException(409, "優惠碼已存在")
+    exp = None
+    if body.expires_at:
+        try:
+            exp = datetime.fromisoformat(body.expires_at).replace(tzinfo=timezone(timedelta(hours=8))) \
+                .astimezone(timezone.utc).isoformat(timespec="seconds")
+        except ValueError:
+            raise HTTPException(400, "到期日格式不正確")
+    conn.execute("INSERT INTO coupons (code, description, kind, value, max_uses, first_order_only, expires_at, created_at) "
+                 "VALUES (?,?,?,?,?,?,?,?)", (code, body.description.strip(), body.kind, body.value, body.max_uses,
+                                             int(body.first_order_only), exp, db.now()))
+    conn.commit()
+    return {"ok": True}
+
+
+@app.post("/api/admin/coupons/{code}/toggle", dependencies=[Depends(require_admin)])
+def toggle_coupon(code: str):
+    if not one("SELECT 1 FROM coupons WHERE code=?", code):
+        raise HTTPException(404, "優惠碼不存在")
+    conn.execute("UPDATE coupons SET active = 1 - active WHERE code=?", (code,))
+    conn.commit()
+    return {"ok": True}
+
+
+class RefundDecisionIn(BaseModel):
+    approve: bool
+
+
+@app.post("/api/admin/refunds/{order_no}", dependencies=[Depends(require_admin)])
+def decide_refund(order_no: str, body: RefundDecisionIn):
+    """審核退款：同意後訂單改為已退款，並扣回這筆訂單給的 Pro 天數。"""
+    o = one("SELECT * FROM orders WHERE order_no=? AND refund_status='requested'", order_no)
+    if not o:
+        raise HTTPException(404, "找不到待審核的退款")
+    if not body.approve:
+        conn.execute("UPDATE orders SET refund_status='rejected' WHERE id=?", (o["id"],))
+    else:
+        # 真實金流要在這裡呼叫金流商的退款 API，成功後才改狀態
+        conn.execute("UPDATE orders SET refund_status='approved', status='refunded' WHERE id=?", (o["id"],))
+        u = one("SELECT plan, pro_until FROM users WHERE id=?", o["user_id"])
+        if u["pro_until"]:
+            until = datetime.fromisoformat(u["pro_until"]) - timedelta(days=PLANS[o["plan"]]["days"])
+            if until.isoformat(timespec="seconds") <= db.now():
+                conn.execute("UPDATE users SET plan='free', pro_until=NULL WHERE id=?", (o["user_id"],))
+            else:
+                conn.execute("UPDATE users SET pro_until=? WHERE id=?", (until.isoformat(timespec="seconds"), o["user_id"]))
+    conn.commit()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- 下架提醒
+def leaving_soon(uid: int, days: int = 7) -> list[dict]:
+    """使用者「準備開追／追劇中」的作品裡，N 天內要從平台下架的。"""
+    limit = (date.today() + timedelta(days=days)).isoformat()
+    return rows("SELECT t.id title_id, t.title, a.platform, p.name platform_name, a.leaving_on FROM watch w "
+                "JOIN titles t ON t.id=w.title_id JOIN availability a ON a.title_id=t.id "
+                "JOIN platforms p ON p.code=a.platform "
+                "WHERE w.user_id=? AND w.status IN ('want','watching') AND a.leaving_on IS NOT NULL "
+                "AND a.leaving_on >= ? AND a.leaving_on <= ? ORDER BY a.leaving_on", uid, date.today().isoformat(), limit)
+
+
+@app.get("/api/alerts")
+def my_alerts(u=Depends(require_user)):
+    return leaving_soon(u["id"])
+
+
+def send_leaving_alerts() -> int:
+    """寄出下架提醒信，同一部片同一平台只寄一次。回傳寄出的封數。"""
+    sent = 0
+    c = db.connect()   # 背景執行緒用自己的連線
+    try:
+        users = [dict(r) for r in c.execute("SELECT id, display_name, email FROM users WHERE email IS NOT NULL")]
+        limit = (date.today() + timedelta(days=7)).isoformat()
+        for u in users:
+            items = [dict(r) for r in c.execute(
+                "SELECT t.id, t.title, a.platform, p.name, a.leaving_on FROM watch w JOIN titles t ON t.id=w.title_id "
+                "JOIN availability a ON a.title_id=t.id JOIN platforms p ON p.code=a.platform "
+                "WHERE w.user_id=? AND w.status IN ('want','watching') AND a.leaving_on BETWEEN ? AND ? "
+                "AND NOT EXISTS (SELECT 1 FROM leaving_alerts x WHERE x.user_id=w.user_id AND x.title_id=t.id "
+                "AND x.platform=a.platform)", (u["id"], date.today().isoformat(), limit))]
+            if not items:
+                continue
+            lines = "\n".join(f"・《{i['title']}》將在 {i['leaving_on']} 從 {i['name']} 下架" for i in items)
+            mailer.send(u["email"], "CineLoop 影聚｜你想看的作品快下架了",
+                        f"{u['display_name']} 你好：\n\n你清單裡有作品即將下架，把握時間看完吧！\n\n{lines}\n\n— CineLoop 影聚")
+            for i in items:
+                c.execute("INSERT OR IGNORE INTO leaving_alerts VALUES (?,?,?,?)", (u["id"], i["id"], i["platform"], db.now()))
+            c.commit()
+            sent += 1
+    finally:
+        c.close()
+    return sent
+
+
+def _alert_loop():
+    while True:
+        try:
+            n = send_leaving_alerts()
+            if n:
+                print(f"[ALERT] 寄出 {n} 封下架提醒")
+        except Exception as e:
+            print(f"[ALERT] 下架提醒失敗：{e}")
+        time.sleep(6 * 3600)   # 每 6 小時檢查一次
+
+
+if os.environ.get("DISABLE_BACKGROUND") != "1":
+    threading.Thread(target=_alert_loop, name="leaving-alerts", daemon=True).start()
+
+
 # ---------------------------------------------------------------- 前端
-STATIC_FILES = {"app.js": "text/javascript", "style.css": "text/css"}
+STATIC_FILES = {"app.js": "text/javascript", "style.css": "text/css", "icon.svg": "image/svg+xml"}
+
+
+@app.get("/manifest.webmanifest")
+def manifest():
+    """PWA：讓手機可以「加到主畫面」。"""
+    return FileResponse(BASE / "manifest.webmanifest", media_type="application/manifest+json")
+
+
+@app.get("/sw.js")
+def service_worker():
+    # Service Worker 必須放在網站根目錄，才能管到整個網站
+    return FileResponse(BASE / "sw.js", media_type="text/javascript", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/static/{name}")
 def static_file(name: str):
     if name not in STATIC_FILES:
         raise HTTPException(404)
-    return FileResponse(BASE / name, media_type=STATIC_FILES[name])
+    return FileResponse(BASE / name, media_type=STATIC_FILES[name], headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/")

@@ -166,3 +166,9 @@ DEMO_USERS = [
     ("bob", "Bob 熬夜王", "🦉"),
     ("carol", "Carol 懸疑控", "🔍"),
 ]
+
+# 示範優惠碼：(代碼, 說明, 類型, 數值, 可用次數 None=不限, 是否限首購)
+COUPONS = [
+    ("WELCOME50", "新會員首次訂閱 5 折", "percent", 50, None, 1),
+    ("STUDENT30", "學生方案折抵 NT$30", "amount", 30, 100, 0),
+]

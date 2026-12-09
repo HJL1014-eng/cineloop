@@ -4,11 +4,23 @@ services:
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    startCommand: uvicorn access:app --host 0.0.0.0 --port $PORT
     envVars:
       - key: SECURE_COOKIE
         value: "1"
       - key: PYTHON_VERSION
         value: "3.12.7"
       - key: ADMIN_PASSWORD   # 管理員後台密碼：部署時在 Render 介面填寫，不寫進程式碼
+        sync: false
+      - key: TMDB_API_KEY     # 選填：TMDB 金鑰，有設定才顯示真實海報
+        sync: false
+      - key: SITE_ACCESS_KEY  # 選填：私人展示模式的通關碼，設定後只有帶 ?key=通關碼 的連結能進入
+        sync: false
+      - key: SITE_URL         # 選填：忘記密碼信裡的網址
+        value: "https://cineloop.onrender.com"
+      - key: SMTP_HOST        # 選填：以下 SMTP 設定用來寄忘記密碼信
+        sync: false
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASSWORD
         sync: false
