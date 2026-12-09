@@ -420,3 +420,110 @@ def test_admin_funnel_and_arpu():
     assert [f["step"] for f in s["funnel"]] == ["註冊會員", "設定訂閱平台", "建立追劇清單", "點擊導流", "付費 Pro"]
     assert s["funnel"][0]["n"] >= s["funnel"][-1]["n"]
     assert "arpu" in s and "ratings" in s and "coupon_stats" in s and "top_referrers" in s
+
+
+# ---------------- 喜好選表：推薦串流平台 ----------------
+def test_quiz_recommend_for_guest_and_saves_for_user():
+    g = client().get("/api/quiz/genres").json()
+    assert len(g["genres"]) == 10 and all(x["count"] >= 0 for x in g["genres"])
+    r = client().post("/api/quiz/recommend", json={"genres": ["scifi"], "kind": "series"}).json()
+    assert r["best"] == "prime" and r["ranking"][0]["code"] == "prime" and r["ranking"][0]["count"] >= 1
+    assert all(t["kind"] in ("影集", "實境節目", "紀錄片") for p in r["ranking"] for t in p["titles"])
+    assert "cinema" not in [p["code"] for p in r["ranking"]]
+    assert client().post("/api/quiz/recommend", json={"genres": ["nope"]}).status_code == 400
+    assert client().post("/api/quiz/recommend", json={"genres": []}).status_code == 422
+    c = _new_user("quizzer")
+    c.put("/api/me/platforms", json={"platforms": ["netflix"]})
+    r = c.post("/api/quiz/recommend", json={"genres": ["crime", "crime", "docu"], "kind": "any"}).json()
+    assert r["best"] == "netflix" and r["ranking"][0]["owned"] and "已經訂閱" in r["tip"]
+    assert c.get("/api/me/prefs").json()["prefs"]["genres"] == ["crime", "docu"]
+
+
+def test_quiz_no_match_is_honest():
+    r = client().post("/api/quiz/recommend", json={"genres": ["romance"], "kind": "series"}).json()
+    assert r["best"] is None and "還沒有符合" in r["tip"]
+
+
+# ---------------- 搜尋頁改版：/api/browse ----------------
+def _browse(c=None, **p):
+    return (c or client()).get("/api/browse", params=p)
+
+
+def test_browse_facets_and_platform_counts():
+    r = _browse().json()
+    assert r["total"] == 25 and r["mode"] is None
+    assert [f["value"] for f in r["facets"]["kind"]] == ["電影", "影集", "紀錄片", "綜藝／實境"]
+    assert [f["value"] for f in r["facets"]["region"]] == ["台灣", "香港", "日本", "韓國", "歐美"]
+    assert len(r["facets"]["genre"]) == 10 and len(r["facets"]["released"]) == 4
+    plat = {f["value"]: f["count"] for f in r["facets"]["platform"]}
+    assert plat["cinema"] == 18 and plat["hbogo"] == 0   # 沒作品的平台部數為 0（前端變灰）
+
+
+def test_browse_union_within_and_intersection_across():
+    both = _browse(region="台灣,香港").json()
+    tw = _browse(region="台灣").json()["total"]
+    hk = _browse(region="香港").json()["total"]
+    assert both["total"] == tw + hk and both["mode"] == "filters"
+    narrowed = _browse(region="台灣,香港", genre="劇情").json()
+    assert 0 < narrowed["total"] < both["total"]
+    assert all(t["region"] in ("台灣", "香港") and "劇情" in t["genres"] for t in narrowed["results"])
+    # 同一類的部數不受自己這類已選條件影響
+    assert {f["value"]: f["count"] for f in both["facets"]["region"]}["日本"] == 3
+
+
+def test_browse_mood_tags_only_and_union():
+    r = _browse().json()
+    shown = [f["value"] for f in r["facets"]["tags"]]
+    assert "全家一起看" in shown and "燒腦推理" in shown and "大銀幕必看" in shown
+    assert not any(t in shown for t in ("國片", "港片", "恐怖片", "系列續集", "影展片", "韓綜", "紀錄片"))
+    a = _browse(tags="全家一起看").json()["total"]
+    b = _browse(tags="燒腦推理").json()["total"]
+    both = _browse(tags="全家一起看,燒腦推理").json()
+    assert both["mode"] == "tags" and max(a, b) <= both["total"] <= a + b
+    assert [t["tag"] for t in client().get("/api/tags?mood=1").json()] == [t["tag"] for t in client().get("/api/tags?mood=1").json() if main.is_mood_tag(t["tag"])]
+
+
+def test_browse_rejects_tags_and_filters_together():
+    assert _browse(tags="爽片", region="台灣").status_code == 400
+
+
+def test_browse_card_tag_maps_to_filter():
+    r = _browse(tag="國片").json()
+    assert r["selected"]["region"] == ["台灣"] and r["selected"]["tags"] == [] and r["mode"] == "filters"
+    assert _browse(tag="恐怖片").json()["selected"]["genre"] == ["恐怖／驚悚"]
+    assert _browse(tag="紀錄片").json()["selected"]["kind"] == ["紀錄片"]
+    other = _browse(tag="影展片").json()
+    assert other["selected"]["tags"] == ["影展片"] and other["total"] >= 1
+
+
+def test_browse_keyword_platform_with_filters_and_suggestions():
+    r = _browse(q="哥吉拉", platform="cinema", region="日本").json()
+    assert r["total"] == 1
+    zero = _browse(region="韓國", genre="愛情").json()
+    assert zero["total"] == 0 and zero["suggestions"]
+    assert {s["value"] for s in zero["suggestions"]} <= {"韓國", "愛情"} and all(s["count"] > 0 for s in zero["suggestions"])
+
+
+def test_browse_release_buckets_from_today():
+    assert main._release_bucket(None) is None
+    today = main.datetime.now(main.timezone(main.timedelta(hours=8))).date()
+    assert main._release_bucket((today + main.timedelta(days=3)).isoformat()) == "即將上映"
+    assert main._release_bucket((today - main.timedelta(days=14)).isoformat()) == "近 2 週"
+    assert main._release_bucket((today - main.timedelta(days=15)).isoformat()) == "2 週～1 個月"
+    assert main._release_bucket((today - main.timedelta(days=40)).isoformat()) == "1 個月以上"
+
+
+def test_region_backfilled_for_old_database(tmp_path):
+    import sqlite3
+    import db as dbm
+    old = tmp_path / "old.db"
+    conn = sqlite3.connect(old)
+    conn.executescript("CREATE TABLE titles (id INTEGER PRIMARY KEY, title TEXT NOT NULL); "
+                       "INSERT INTO titles (title) VALUES ('哥吉拉-0.0'), ('黑潮');")
+    conn.commit()
+    conn.close()
+    conn = sqlite3.connect(old)
+    conn.executescript(dbm.SCHEMA)
+    dbm._migrate(conn)
+    got = dict(conn.execute("SELECT title, region FROM titles").fetchall())
+    assert got == {"哥吉拉-0.0": "日本", "黑潮": None}

@@ -570,7 +570,7 @@ async function adBanner() {
   </div>`;
 }
 async function viewHome() {
-  const [all, tags, top, ad] = await Promise.all([api("/api/search"), api("/api/tags"), api("/api/reviews/top"), adBanner()]);
+  const [all, tags, top, ad] = await Promise.all([api("/api/search"), api("/api/tags?mood=1"), api("/api/reviews/top"), adBanner()]);
   const leaving = all.filter((t) => t.availability.some((a) => a.days_left !== null && a.days_left <= 14));
   let rec = "";
   if (state.me) {
@@ -605,6 +605,7 @@ async function viewHome() {
           <button class="btn primary">搜尋</button>
         </form>
         <div class="hero-plats pop p3">${state.platforms.map((p) => `<span>${esc(p.name)}</span>`).join("")}</div>
+        <a class="btn quiz-cta pop p3" href="#/quiz">🎯 30 秒測驗：哪個串流平台最適合我？</a>
       </div>
       <div class="hero-stack">${stickers}</div>
     </section>
@@ -626,51 +627,176 @@ async function viewHome() {
 }
 
 /* ---------------- 頁面：搜尋 ---------------- */
+/* ---------------- 頁面：搜尋（官方篩選條件 × 社群情境標籤，兩種方式擇一） ---------------- */
+const FILTER_KEYS = ["kind", "region", "genre", "released"];
+const FILTER_LABELS = { kind: "形式", region: "地區", genre: "類型", released: "上映時間" };
+const SEARCH_UI = { open: null, undo: null, notice: "", focus: null };   // 在搜尋頁內切換條件時保留的介面狀態
+
+function searchHash(sel) {
+  const p = new URLSearchParams();
+  if (sel.q) p.set("q", sel.q);
+  if (sel.platform) p.set("platform", sel.platform);
+  if (sel.mine) p.set("mine", "1");
+  if (sel.sort && sel.sort !== "new") p.set("sort", sel.sort);
+  if (sel.tags?.length) p.set("tags", sel.tags.join(","));
+  FILTER_KEYS.forEach((k) => sel[k]?.length && p.set(k, sel[k].join(",")));
+  const qs = p.toString().replaceAll("%2C", ",");
+  return "#/search" + (qs ? "?" + qs : "");
+}
+function goSearch(next, { notice = "", undo = null, focus = null } = {}) {
+  SEARCH_UI.notice = notice;
+  SEARCH_UI.undo = undo;
+  SEARCH_UI.focus = focus;
+  const h = searchHash(next);
+  if (location.hash === h) viewSearch(new URLSearchParams(h.split("?")[1] || ""));
+  else location.hash = h;
+}
+
 async function viewSearch(params) {
-  const q = params.get("q") || "", tag = params.get("tag") || "", platform = params.get("platform") || "";
-  const mine = params.get("mine") === "1";
-  const sort = params.get("sort") || "new";
-  const qs = new URLSearchParams({ q, tag, platform, sort, mine: mine ? "true" : "false" });
-  const [results, tags] = await Promise.all([api("/api/search?" + qs), api("/api/tags")]);
-  const go = (patch) => {
-    const p = new URLSearchParams({ q, tag, platform, sort: sort === "new" ? "" : sort, mine: mine ? "1" : "", ...patch });
-    [...p.keys()].forEach((k) => !p.get(k) && p.delete(k));
-    location.hash = "#/search?" + p;
+  const qs = new URLSearchParams();
+  ["q", "platform", "sort", "tags", "kind", "region", "genre", "released", "tag"].forEach((k) => params.get(k) && qs.set(k, params.get(k)));
+  if (params.get("mine") === "1") qs.set("mine", "true");
+  let r;
+  try {
+    r = await api("/api/browse?" + qs);
+  } catch (err) {
+    if (err.status !== 400) throw err;
+    params.delete("tags");   // 網址同時帶了兩種條件：保留篩選條件
+    location.hash = "#/search?" + params.toString().replaceAll("%2C", ",");
+    return;
+  }
+  const sel = r.selected;
+  const canonical = searchHash(sel);
+  if (location.hash !== canonical) history.replaceState(null, "", canonical);   // 例如 tag=國片 → region=台灣
+  const nFilters = FILTER_KEYS.reduce((n, k) => n + sel[k].length, 0);
+  const clone = () => JSON.parse(JSON.stringify(sel));
+  const facetBtn = (cat, f, extra = "") => {
+    const off = f.count === 0 && !f.selected;
+    return `<button type="button" class="fopt ${f.selected ? "on" : ""} ${extra}" data-cat="${cat}" data-v="${esc(f.value)}"
+      data-focus="f:${cat}:${esc(f.value)}" aria-pressed="${f.selected}" ${off ? "disabled" : ""}>
+      ${cat === "tags" ? "#" : ""}${esc(f.label)} <span class="fcount">${f.count}</span></button>`;
   };
+  const tagLabel = sel.tags.length ? `🎭 ${esc(sel.tags[0])}${sel.tags.length > 1 ? ` ＋${sel.tags.length - 1}` : ""}` : "🎭 今天想看什麼感覺？";
+  const filterLabel = `🔍 篩選條件${nFilters ? ` (${nFilters})` : ""}`;
+  const platName = (code) => (r.facets.platform.find((p) => p.value === code) || {}).label || code;
+  const chips = [];
+  if (sel.q) chips.push(["q", sel.q, `關鍵字：${sel.q}`]);
+  if (sel.platform) chips.push(["platform", sel.platform, `觀看方式：${platName(sel.platform)}`]);
+  if (sel.mine) chips.push(["mine", "1", "只看我的訂閱能看的"]);
+  sel.tags.forEach((t) => chips.push(["tags", t, `#${t}`]));
+  FILTER_KEYS.forEach((k) => sel[k].forEach((v) => chips.push([k, v, `${FILTER_LABELS[k]}：${v}`])));
+
   view.innerHTML = `
     <h1>全局搜尋</h1>
     <form class="searchbar" id="s-form">
-      <input class="input" name="q" value="${esc(q)}" placeholder="片名、演員、導演或類型…" autofocus autocomplete="off">
+      <input class="input" name="q" value="${esc(sel.q)}" placeholder="片名、演員、導演或類型…" autocomplete="off" aria-label="關鍵字">
       <button class="btn primary">搜尋</button>
     </form>
-    <div class="filters">
-      <span class="chip ${!platform ? "on" : ""}" data-plat="">全部平台</span>
-      ${state.platforms.map((p) => `<span class="chip ${platform === p.code ? "on" : ""}" data-plat="${p.code}">${esc(p.name)}</span>`).join("")}
-      ${state.me ? `<span class="chip ${mine ? "on" : ""}" id="mine">✓ 只看我的訂閱能看的</span>` : ""}
+
+    <div class="plat-row" role="group" aria-label="觀看方式">
+      ${r.facets.platform.map((p) => {
+        const on = p.value === "" ? !sel.platform : p.selected;
+        return `<button type="button" class="chip ${on ? "on" : ""}" data-plat="${p.value}" data-focus="p:${p.value}" aria-pressed="${on}"
+          ${p.count === 0 && !on ? "disabled" : ""}>${esc(p.label)} <span class="fcount">${p.count}</span></button>`;
+      }).join("")}
+      ${state.me ? `<button type="button" class="chip ${sel.mine ? "on" : ""}" id="mine" data-focus="mine" aria-pressed="${sel.mine}">✓ 只看我的訂閱能看的</button>` : ""}
     </div>
-    <div class="filters">
-      <span class="muted small">情境：</span>
-      ${tags.map((g) => `<span class="tag ${tag === g.tag ? "on" : ""}" data-ftag="${esc(g.tag)}">#${esc(g.tag)}</span>`).join("")}
+
+    <div class="find-head"><h2>想找片？</h2><span class="muted small">兩種方式擇一</span></div>
+    <div class="find-toggles">
+      <button type="button" class="find-btn ${sel.tags.length ? "has" : ""}" id="tg-tags" data-panel="tags" data-focus="panel:tags"
+        aria-expanded="${SEARCH_UI.open === "tags"}" aria-controls="panel-tags">${tagLabel}</button>
+      <button type="button" class="find-btn ${nFilters ? "has" : ""}" id="tg-filters" data-panel="filters" data-focus="panel:filters"
+        aria-expanded="${SEARCH_UI.open === "filters"}" aria-controls="panel-filters">${filterLabel}</button>
     </div>
-    <div class="row" style="margin-bottom:12px">
-      <p class="muted small" style="margin:0">找到 ${results.length} 部作品${tag ? `・標籤 #${esc(tag)}` : ""}</p>
+    <div class="panel find-panel" id="panel-tags" ${SEARCH_UI.open === "tags" ? "" : "hidden"}>
+      <p class="small muted">社群大家共創的心情標籤，可以多選（符合任一個就會列出）</p>
+      <div class="fopts">${r.facets.tags.map((f) => facetBtn("tags", f)).join("") || `<span class="muted small">還沒有情境標籤</span>`}</div>
+    </div>
+    <div class="panel find-panel" id="panel-filters" ${SEARCH_UI.open === "filters" ? "" : "hidden"}>
+      <p class="small muted">同一類選多個＝符合任一個；不同類之間＝都要符合。數字是「再勾這個會找到幾部」。</p>
+      ${FILTER_KEYS.map((k) => `<div class="fgroup"><b class="fgroup-name">${FILTER_LABELS[k]}</b>
+        <div class="fopts">${r.facets[k].map((f) => facetBtn(k, f)).join("")}</div></div>`).join("")}
+    </div>
+
+    ${SEARCH_UI.notice ? `<div class="search-notice" role="status">${esc(SEARCH_UI.notice)}
+      ${SEARCH_UI.undo ? `<button type="button" class="btn sm" id="undo-switch">復原</button>` : ""}</div>` : ""}
+
+    ${chips.length ? `<div class="picked" aria-label="已選條件"><span class="small muted">已選</span>
+      ${chips.map(([k, v, label]) => `<span class="picked-chip">${esc(label)}<button type="button" data-rm-cat="${k}" data-rm-v="${esc(v)}"
+        aria-label="移除 ${esc(label)}">✕</button></span>`).join("")}
+      <button type="button" class="btn sm ghost" id="clear-all">全部清除</button></div>` : ""}
+
+    <div class="row" style="margin:14px 0 12px">
+      <p class="muted small" style="margin:0">找到 ${r.total} 部作品</p>
       <span class="spacer"></span>
       <label class="small" style="font-weight:700">排序
         <select class="input select" id="sort">
-          <option value="new" ${sort === "new" ? "selected" : ""}>最新上映</option>
-          <option value="popular" ${sort === "popular" ? "selected" : ""}>最多人在追</option>
-          <option value="rating" ${sort === "rating" ? "selected" : ""}>評分最高</option>
-          <option value="leaving" ${sort === "leaving" ? "selected" : ""}>即將下架優先</option>
+          <option value="new" ${sel.sort === "new" ? "selected" : ""}>最新上映</option>
+          <option value="popular" ${sel.sort === "popular" ? "selected" : ""}>最多人在追</option>
+          <option value="rating" ${sel.sort === "rating" ? "selected" : ""}>評分最高</option>
+          <option value="leaving" ${sel.sort === "leaving" ? "selected" : ""}>即將下架優先</option>
         </select></label>
     </div>
-    ${grid(results)}`;
-  $("#sort").onchange = (e) => go({ sort: e.target.value === "new" ? "" : e.target.value });
+    ${r.total ? grid(r.results) : `<div class="empty">找不到符合的作品
+      ${r.suggestions.length ? `<div class="row" style="justify-content:center;margin-top:12px">${r.suggestions.map((g) =>
+        `<button type="button" class="btn sm" data-rm-cat="${g.key}" data-rm-v="${esc(g.value)}">拿掉「${esc(g.label)}」可以找到 ${g.count} 部</button>`).join("")}</div>` : ""}</div>`}`;
+
   attachSuggest($("#s-form .input"));
-  $("#s-form").onsubmit = (e) => { e.preventDefault(); go({ q: e.target.q.value }); };
-  $$("[data-plat]").forEach((c) => (c.onclick = () => go({ platform: c.dataset.plat })));
-  $$("[data-ftag]").forEach((c) => (c.onclick = () => go({ tag: tag === c.dataset.ftag ? "" : c.dataset.ftag })));
-  const m = $("#mine");
-  if (m) m.onclick = () => go({ mine: mine ? "" : "1" });
+  $("#s-form").onsubmit = (e) => { e.preventDefault(); goSearch({ ...clone(), q: e.target.q.value.trim() }); };
+  $("#sort").onchange = (e) => goSearch({ ...clone(), sort: e.target.value }, { focus: "sort" });
+  $$("[data-plat]").forEach((b) => (b.onclick = () => goSearch({ ...clone(), platform: b.dataset.plat }, { focus: "p:" + b.dataset.plat })));
+  const mineBtn = $("#mine");
+  if (mineBtn) mineBtn.onclick = () => goSearch({ ...clone(), mine: !sel.mine }, { focus: "mine" });
+
+  // 一次只展開一區：打開一個，另一個自動收起；再點同一個就收起
+  $$("[data-panel]").forEach((b) => (b.onclick = () => {
+    SEARCH_UI.open = SEARCH_UI.open === b.dataset.panel ? null : b.dataset.panel;
+    ["tags", "filters"].forEach((p) => {
+      $("#panel-" + p).hidden = SEARCH_UI.open !== p;
+      $("#tg-" + p).setAttribute("aria-expanded", String(SEARCH_UI.open === p));
+    });
+  }));
+
+  // 勾選／取消選項；兩種找片方式互斥，切換時清掉另一邊並提供「復原」
+  $$(".fopt[data-cat]").forEach((b) => (b.onclick = () => {
+    const cat = b.dataset.cat, v = b.dataset.v, next = clone();
+    let notice = "", undo = null;
+    if (cat === "tags" && nFilters) {
+      FILTER_KEYS.forEach((k) => (next[k] = []));
+      notice = "已改用情境找片，篩選條件已清除"; undo = canonical;
+    } else if (cat !== "tags" && sel.tags.length) {
+      next.tags = [];
+      notice = "已改用篩選條件找片，情境標籤已清除"; undo = canonical;
+    }
+    next[cat] = next[cat].includes(v) ? next[cat].filter((x) => x !== v) : [...next[cat], v];
+    goSearch(next, { notice, undo, focus: `f:${cat}:${v}` });
+  }));
+  const remove = (k, v) => {
+    const next = clone();
+    if (k === "mine") next.mine = false;
+    else if (k === "q" || k === "platform") next[k] = "";
+    else next[k] = next[k].filter((x) => x !== v);
+    goSearch(next, { focus: "picked" });
+  };
+  $$("[data-rm-cat]").forEach((b) => (b.onclick = () => remove(b.dataset.rmCat, b.dataset.rmV)));
+  const clearAll = $("#clear-all");
+  if (clearAll) clearAll.onclick = () => goSearch({ q: "", platform: "", mine: false, sort: sel.sort, tags: [], kind: [], region: [], genre: [], released: [] });
+  const undoBtn = $("#undo-switch");
+  if (undoBtn) undoBtn.onclick = () => {
+    const h = SEARCH_UI.undo;
+    SEARCH_UI.notice = ""; SEARCH_UI.undo = null;
+    location.hash = h;
+  };
+
+  // 重新繪製後，焦點留在剛按的選項上（鍵盤操作不會跑掉）
+  if (SEARCH_UI.focus) {
+    const f = SEARCH_UI.focus === "sort" ? $("#sort")
+      : SEARCH_UI.focus === "picked" ? ($(".picked button") || $("#s-form .input"))
+      : $$("[data-focus]").find((el) => el.dataset.focus === SEARCH_UI.focus);
+    (f && !f.disabled ? f : $("#s-form .input"))?.focus({ preventScroll: true });
+    SEARCH_UI.focus = null;
+  }
 }
 
 /* ---------------- 頁面：動態牆 ---------------- */
@@ -831,7 +957,12 @@ async function viewListDetail(id) {
 /* ---------------- 頁面：我的 ---------------- */
 async function viewMe() {
   if (!state.me) return loginWall("登入後查看你的追劇紀錄與年度總結");
-  const [sum, all, orders, alerts] = await Promise.all([api("/api/summary"), api("/api/search"), api("/api/orders"), api("/api/alerts")]);
+  const [sum, all, orders, alerts, prefRes, quizMeta] = await Promise.all([api("/api/summary"), api("/api/search"), api("/api/orders"),
+    api("/api/alerts"), api("/api/me/prefs"), api("/api/quiz/genres")]);
+  const prefs = prefRes.prefs && {
+    labels: quizMeta.genres.filter((g) => prefRes.prefs.genres.includes(g.code)).map((g) => g.label),
+    kindLabel: (quizMeta.kinds.find((k) => k.code === prefRes.prefs.kind) || {}).label || "都可以",
+  };
   const refLink = `${location.origin}/#/join?ref=${state.me.referral_code}`;
   const me = state.me;
   const byStatus = (s) => all.filter((t) => t.my_status === s);
@@ -849,6 +980,12 @@ async function viewMe() {
         <span class="small">${esc(a.platform_name)} ${a.leaving_on} 下架</span></div>`).join("")}
       <p class="small muted">${me.email ? "我們也會寄 Email 提醒你。" : "到下方「帳號安全」綁定 Email，就能收到下架提醒信。"}</p>
     </section>` : ""}
+
+    <section class="section panel">
+      <div class="row"><h2 style="margin:0">🎯 我的影劇喜好</h2><span class="spacer"></span>
+        <a class="btn sm primary" href="#/quiz">${prefs ? "重新選擇／看推薦" : "填喜好選表"}</a></div>
+      <p class="small muted" style="margin-top:8px">${prefs ? `你喜歡：${esc(prefs.labels.join("、"))}（${esc(prefs.kindLabel)}）` : "還沒填過。選幾個喜歡的類型，幫你找出最適合的串流平台。"}</p>
+    </section>
 
     <section class="section panel referral">
       <h2>🎁 邀請好友，一起送 Pro</h2>
@@ -1412,6 +1549,136 @@ function loginWall(msg) {
   $("#lw").onclick = () => openAuth();
 }
 
+/* ---------------- 喜好選表：推薦適合的串流平台 ---------------- */
+const QUIZ_SEEN_KEY = "cineloop-quiz-seen";
+function quizSeen() { try { return localStorage.getItem(QUIZ_SEEN_KEY) === "1"; } catch { return true; } }
+function markQuizSeen() { try { localStorage.setItem(QUIZ_SEEN_KEY, "1"); } catch { /* 無痕模式等情況，略過 */ } }
+
+// 第一次進站時，邀請使用者花 30 秒填喜好選表（登入或未登入都會出現，只出現一次）
+async function maybeOfferQuiz() {
+  if (quizSeen()) return;
+  const [path] = (location.hash.slice(1) || "/").split("?");
+  if (path !== "/" && path !== "") return;
+  if (state.me) {
+    try { if ((await api("/api/me/prefs")).prefs) return markQuizSeen(); } catch { return; }
+  }
+  setTimeout(() => {
+    if (!$("#modal").hidden) return;   // 已經開著其他視窗就不要打擾
+    openModal(`
+      <div class="quiz-intro">
+        <div class="quiz-emoji">🎯</div>
+        <h2>30 秒找到最適合你的串流平台</h2>
+        <p class="muted">選幾個你喜歡的影劇類型，我們用片庫裡的真實作品幫你算出哪個平台最划算。不用登入也能玩。</p>
+        <div class="row" style="justify-content:center;margin-top:16px">
+          <a class="btn primary" href="#/quiz" id="quiz-go">開始選擇</a>
+          <button class="btn ghost" data-close id="quiz-skip">先逛逛</button>
+        </div>
+      </div>`, true);
+    markQuizSeen();
+    $("#quiz-go").onclick = () => closeModal();
+  }, 900);
+}
+
+async function viewQuiz() {
+  markQuizSeen();
+  const [{ genres, kinds }, saved] = await Promise.all([
+    api("/api/quiz/genres"),
+    state.me ? api("/api/me/prefs").catch(() => ({ prefs: null })) : Promise.resolve({ prefs: null }),
+  ]);
+  const picked = new Set(saved.prefs?.genres || []);
+  let kind = saved.prefs?.kind || "any";
+  view.innerHTML = `
+    <section class="quiz-head">
+      <h1>🎯 哪個串流平台最適合你？</h1>
+      <p class="muted">選出你喜歡的影劇類型（可以複選），我們會依照片庫裡每個平台的作品，幫你排出最適合的平台。</p>
+    </section>
+    <section class="panel quiz-panel">
+      <h3>1. 你喜歡哪些類型？</h3>
+      <div class="quiz-genres">
+        ${genres.map((g) => `<button type="button" class="quiz-genre ${picked.has(g.code) ? "on" : ""}" data-genre="${g.code}">
+          <span class="quiz-genre-icon">${g.icon}</span><b>${esc(g.label)}</b><span class="small muted">${g.count} 部</span></button>`).join("")}
+      </div>
+      <h3 style="margin-top:20px">2. 比較常看電影還是影集？</h3>
+      <div class="filters" style="margin:8px 0 0">
+        ${kinds.map((k) => `<span class="chip ${kind === k.code ? "on" : ""}" data-qkind="${k.code}">${esc(k.label)}</span>`).join("")}
+      </div>
+      <div class="row" style="margin-top:22px">
+        <button class="btn primary" id="quiz-submit">幫我推薦平台 →</button>
+        <span class="small muted" id="quiz-hint">${picked.size ? `已選 ${picked.size} 類` : "至少選一個類型"}</span>
+        ${state.me ? "" : `<span class="spacer"></span><span class="small muted">登入後會記住你的選擇</span>`}
+      </div>
+    </section>
+    <div id="quiz-result"></div>`;
+
+  const hint = () => ($("#quiz-hint").textContent = picked.size ? `已選 ${picked.size} 類` : "至少選一個類型");
+  $$("[data-genre]").forEach((b) => (b.onclick = () => {
+    const c = b.dataset.genre;
+    picked.has(c) ? picked.delete(c) : picked.add(c);
+    b.classList.toggle("on", picked.has(c));
+    hint();
+  }));
+  $$("[data-qkind]").forEach((c) => (c.onclick = () => {
+    kind = c.dataset.qkind;
+    $$("[data-qkind]").forEach((x) => x.classList.toggle("on", x === c));
+  }));
+  $("#quiz-submit").onclick = async () => {
+    if (!picked.size) return toast("請至少選一個類型");
+    try {
+      const r = await api("/api/quiz/recommend", { method: "POST", body: { genres: [...picked], kind } });
+      renderQuizResult(r);
+      $("#quiz-result").scrollIntoView({ behavior: "smooth", block: "start" });
+    } catch (err) { toast(err.message); }
+  };
+  if (saved.prefs) $("#quiz-submit").click();   // 有存過的選擇：直接顯示上次的結果
+}
+
+function renderQuizResult(r) {
+  const best = r.ranking.find((p) => p.code === r.best);
+  const maxScore = Math.max(1, ...r.ranking.map((p) => p.score));
+  const titleChips = (list) => list.map((t) => `
+    <button class="quiz-title" data-title="${t.id}">${miniPoster(t)}<span><b>${esc(t.title)}</b>
+      <span class="small muted">${esc(t.kind)}${t.access === "rent" ? `・租借 NT$${t.price}` : ""}・${esc(t.match.join("、"))}</span></span></button>`).join("");
+  $("#quiz-result").innerHTML = `
+    ${best ? `
+    <section class="quiz-best" style="--pc:${best.color}">
+      <div class="quiz-best-tag">最適合你的平台</div>
+      <h2>${esc(best.name)} ${best.owned ? `<span class="pro-badge">你已訂閱</span>` : ""}</h2>
+      <p>${esc(r.tip)}</p>
+      <div class="quiz-titles">${titleChips(best.titles)}</div>
+      ${best.titles[0] ? `<a class="btn primary" href="/go/${best.titles[0].id}/${best.code}" target="_blank" rel="noopener">前往 ${esc(best.name)} ↗</a>` : ""}
+    </section>` : `<section class="panel"><h2>還找不到適合的平台</h2><p class="muted">${esc(r.tip)}</p></section>`}
+
+    <section class="section" style="margin-top:28px">
+      <div class="section-head"><h2>各平台比較</h2><span class="muted small">依符合作品數排名</span></div>
+      <div class="quiz-rank">
+        ${r.ranking.map((p, i) => `
+          <div class="panel quiz-rank-row ${p.score ? "" : "dim"}" style="--pc:${p.color}">
+            <div class="quiz-rank-no">${i + 1}</div>
+            <div style="flex:1;min-width:0">
+              <div class="row"><b>${esc(p.name)}</b>${p.owned ? `<span class="pro-badge">已訂閱</span>` : ""}
+                <span class="spacer"></span><span class="small">月費 NT$ ${p.price}${p.per_title ? `・每部約 NT$ ${p.per_title}` : ""}</span></div>
+              <div class="bar" style="margin:8px 0"><i style="width:${(p.score / maxScore) * 100}%;background:var(--pc)"></i></div>
+              <div class="small muted">${p.count ? `符合 ${p.count} 部：${p.titles.map((t) => esc(t.title)).join("、")}` : "目前片庫中沒有符合的作品"}</div>
+            </div>
+          </div>`).join("")}
+      </div>
+    </section>
+
+    ${r.cinema.length ? `
+    <section class="section">
+      <div class="section-head"><h2>院線也有你會喜歡的 🎬</h2><span class="muted small">現正上映</span></div>
+      <div class="quiz-titles">${titleChips(r.cinema)}</div>
+    </section>` : ""}
+
+    <p class="small muted">推薦依據本站片庫的 ${r.catalog_size} 部作品計算：訂閱內含的作品算 1 分、要另外租借的算 0.5 分，同一部符合越多你選的類型分數越高；同分時月費便宜的排前面。
+      片庫會持續擴充，各平台實際上架內容請以平台公告為準。</p>
+    <div class="row"><button class="btn" id="quiz-again">重新選擇</button>
+      ${state.me ? `<a class="btn ghost" href="#/me">到「我的」設定已訂閱的平台</a>` : `<button class="btn ghost" id="quiz-login">登入，記住我的選擇</button>`}</div>`;
+  $("#quiz-again").onclick = () => window.scrollTo({ top: 0, behavior: "smooth" });
+  const ql = $("#quiz-login");
+  if (ql) ql.onclick = () => openAuth();
+}
+
 /* ---------------- 路由 ---------------- */
 async function route() {
   const [path, query] = (location.hash.slice(1) || "/").split("?");
@@ -1429,6 +1696,7 @@ async function route() {
     else if (name === "pro") await viewPro();
     else if (name === "admin") await viewAdmin();
     else if (name === "reset") await viewReset(params);
+    else if (name === "quiz") await viewQuiz();
     else if (name === "save") await viewSave();
     else if (name === "u" && seg[1]) await viewProfile(decodeURIComponent(seg[1]));
     else if (name === "shared" && seg[1]) await viewShared(seg[1]);
@@ -1440,7 +1708,18 @@ async function route() {
     view.innerHTML = `<div class="empty">載入失敗：${esc(err.message)}</div>`;
   }
 }
-window.addEventListener("hashchange", () => { closeModal(); route(); window.scrollTo(0, 0); });
+const routeName = () => (location.hash.slice(1) || "/").split("?")[0].split("/").filter(Boolean)[0] || "home";
+let lastRoute = routeName();
+window.addEventListener("hashchange", () => {
+  const now = routeName(), stay = lastRoute === "search" && now === "search";
+  lastRoute = now;
+  closeModal();
+  route();
+  if (!stay) {
+    window.scrollTo(0, 0);   // 在搜尋頁內改條件不要捲回頁首
+    Object.assign(SEARCH_UI, { open: null, notice: "", undo: null });   // 從別頁進搜尋頁：兩區都收起
+  }
+});
 
 (async function init() {
   [state.platforms, state.config] = await Promise.all([api("/api/platforms"), api("/api/config")]);
@@ -1449,5 +1728,6 @@ window.addEventListener("hashchange", () => { closeModal(); route(); window.scro
   $("#theme-btn").onclick = () => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
   await loadMe();
-  route();
+  await route();
+  maybeOfferQuiz();
 })();

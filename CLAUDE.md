@@ -20,7 +20,8 @@
 - 所有檔案都放在 repo 根目錄（為了方便從網頁上傳，刻意扁平化）
 
 ```
-main.py        API 路由：帳號（忘記／修改密碼、邀請碼，邀請人獎勵上限 10 次）、搜尋（自動完成、4 種排序）、評分、社群、
+main.py        API 路由：帳號（忘記／修改密碼、邀請碼，邀請人獎勵上限 10 次）、搜尋（自動完成、4 種排序）、
+               搜尋頁 /api/browse（官方篩選條件 × 社群情境標籤，擇一）、喜好選表推薦串流平台（/api/quiz/*）、評分、社群、
                通知中心、刪除自己的短評、個人公開頁、片單（投票、揪團、分享）、推薦、最省訂閱組合、
                訂閱結帳（優惠碼、電子發票、退款）、下架提醒、管理員後台（營收圖、CSV、優惠碼成效、轉換漏斗、ARPU、退款審核）、
                CPA 導流、安全性 HTTP 標頭（CSP 等）
@@ -28,7 +29,7 @@ db.py          資料表結構與示範資料；資料庫是空的時候才會�
 tmdb.py        TMDB 海報／劇照／預告片匯入（有 TMDB_API_KEY 才執行，啟動時在背景跑）
 mailer.py      寄信（忘記密碼、下架提醒）；沒設定 SMTP 時信件內容只印在伺服器紀錄
 access.py      私人展示模式（SITE_ACCESS_KEY 通關碼）＋禁止搜尋引擎收錄；啟動指令改成 uvicorn access:app
-test_app.py / test_access.py   pytest 自動化測試（pip install pytest httpx 後執行 pytest -q），共 29 項
+test_app.py / test_access.py   pytest 自動化測試（pip install pytest httpx 後執行 pytest -q），共 39 項
 manifest.webmanifest / sw.js / icon.svg   PWA：手機可以「加到主畫面」
 seed_data.py   片庫：25 部 2026 年 11 月的真實院線電影與串流作品（資料來源寫在檔案開頭）
 security.py    PBKDF2 密碼雜湊、session token
@@ -74,7 +75,7 @@ uvicorn main:app --reload            # http://localhost:8000 ，API 文件在 /d
 3. **付款是模擬的**：`payments.py` 的 MockGateway 任何人都能「付款成功」→ 要接真實金流
 4. **片庫是手動整理的**：已可用 TMDB 顯示真實海報（要設定 `TMDB_API_KEY`），沒設定時是 CSS 設計款海報；串流平台的台灣上架狀態沒有逐一查證
 5. **登入功能**：已有忘記密碼（Email 重設連結）與修改密碼；還沒有 email 驗證、第三方登入；登入次數限制存在記憶體裡（重啟就重置）
-6. **有 29 項自動化測試，但還沒有 CI**（每次改完要自己在本機跑 `pytest -q`）
+6. **有 39 項自動化測試，但還沒有 CI**（每次改完要自己在本機跑 `pytest -q`）
 
 ## 開發路線（建議優先順序）
 
@@ -85,6 +86,14 @@ uvicorn main:app --reload            # http://localhost:8000 ，API 文件在 /d
 4. **帳號安全**：email 驗證、忘記密碼、Google 登入、CSRF 防護、登入限制改存 Redis
 5. **金流**：接綠界 ECPay 或 TapPay；**付款結果一定要在後端 callback 驗證簽章後才改訂單狀態**
 6. **上線必備**：服務條款、隱私權政策、退款政策、自訂網域、錯誤監控（Sentry）
+
+## 分類規則（搜尋頁與喜好選表共用，定義在 main.py）
+
+- `GENRE_GROUPS`：10 大類型，由片庫的細類型合併而成；喜好選表 `QUIZ_GENRES` 也用同一套
+- `KIND_GROUPS`（形式）、`REGIONS`（地區，資料在 `seed_data.py` 的 `REGION_OF`，不確定的作品不填）、`RELEASE_BUCKETS`（依台灣時間的今天計算）
+- 情境標籤只顯示「心情／情境」類：`is_mood_tag()` 用 `NON_MOOD_WORDS` 排除分類型字眼，`MOOD_EXCEPTIONS` 是例外
+- 作品卡片上的分類型標籤用 `TAG_TO_FILTER` 換成官方篩選；新增這類標籤時記得補對應
+- 同一類多選＝聯集、不同類＝交集；情境標籤和篩選條件不能同時用（後端回傳 400）
 
 ## 資料真實性規則
 
