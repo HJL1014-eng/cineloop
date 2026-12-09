@@ -464,8 +464,12 @@ def search(request: Request, q: str = "", tag: str = "", platform: str = "", min
 
 
 @app.get("/api/tags")
-def popular_tags():
-    return rows("SELECT tag, COUNT(DISTINCT title_id) n FROM tags GROUP BY tag ORDER BY n DESC, tag LIMIT 24")
+def popular_tags(mood: bool = False):
+    """mood=1 時只回傳「心情／情境」類標籤（首頁「用心情找片」用）。"""
+    tags = rows("SELECT tag, COUNT(DISTINCT title_id) n FROM tags GROUP BY tag ORDER BY n DESC, tag")
+    if mood:
+        tags = [t for t in tags if is_mood_tag(t["tag"])]
+    return tags[:24]
 
 
 @app.get("/api/titles/{tid}")
@@ -986,6 +990,287 @@ def savings(u=Depends(require_user)):
     ids = [r["title_id"] for r in rows("SELECT title_id FROM watch WHERE user_id=? AND status IN ('want','watching')", u["id"])]
     owned = {r["platform"] for r in rows("SELECT platform FROM user_platforms WHERE user_id=?", u["id"])}
     return plan_savings(ids, owned)
+
+
+# ---------------------------------------------------------------- 搜尋頁：官方篩選條件 × 社群情境標籤
+# 官方篩選條件的 4 類（同一類多選＝聯集，不同類之間＝交集）
+KIND_GROUPS = {"電影": {"電影"}, "影集": {"影集"}, "紀錄片": {"紀錄片"}, "綜藝／實境": {"實境節目", "綜藝"}}
+REGIONS = ["台灣", "香港", "日本", "韓國", "歐美"]
+GENRE_GROUPS = {   # 10 大類型：一部片可屬於多類
+    "動作／冒險": {"動作", "冒險"},
+    "犯罪／懸疑": {"犯罪", "警匪", "推理", "懸疑"},
+    "科幻／奇幻": {"科幻", "奇幻", "怪獸", "賽博龐克"},
+    "劇情": {"劇情"},
+    "家庭": {"家庭"},
+    "紀實／傳記": {"紀錄片", "傳記", "運動", "攝影"},
+    "喜劇": {"喜劇"},
+    "動畫": {"動畫"},
+    "恐怖／驚悚": {"恐怖", "驚悚"},
+    "愛情": {"愛情", "浪漫"},
+}
+RELEASE_BUCKETS = ["近 2 週", "2 週～1 個月", "1 個月以上", "即將上映"]
+FILTER_KEYS = ("kind", "region", "genre", "released")
+FILTER_OPTIONS = {"kind": list(KIND_GROUPS), "region": REGIONS, "genre": list(GENRE_GROUPS), "released": RELEASE_BUCKETS}
+
+# 情境標籤只保留「心情／情境」類：含有地區、形式、類型或作品資訊字眼的標籤不算（但不刪除，作品卡片照樣顯示）
+NON_MOOD_WORDS = ("國片", "港片", "台灣", "香港", "日本", "韓", "歐美", "歐洲", "美國", "華語", "電影", "影集", "動畫",
+                  "紀錄", "實境", "綜藝", "恐怖", "驚悚", "喜劇", "愛情", "科幻", "奇幻", "動作", "犯罪", "警匪", "懸疑",
+                  "劇情", "家庭", "傳記", "運動", "藝術", "攝影", "怪獸", "賽博龐克", "續集", "前傳", "系列", "改編",
+                  "影展", "金馬", "迪士尼", "LGBTQ")
+MOOD_EXCEPTIONS = {"燒腦推理", "全家一起看"}   # 雖然含有類型字眼，但其實是在描述心情／情境
+
+
+def is_mood_tag(tag: str) -> bool:
+    return tag in MOOD_EXCEPTIONS or not any(w in tag for w in NON_MOOD_WORDS)
+
+
+# 作品卡片上的「分類型」標籤 → 對應的官方篩選條件；對應不到的照情境標籤篩選
+TAG_TO_FILTER = {
+    "國片": {"region": ["台灣"]}, "港片": {"region": ["香港"]},
+    "日本電影": {"region": ["日本"], "kind": ["電影"]}, "日本動畫": {"region": ["日本"], "genre": ["動畫"]},
+    "韓國電影": {"region": ["韓國"], "kind": ["電影"]}, "韓綜": {"region": ["韓國"], "kind": ["綜藝／實境"]},
+    "歐洲影集": {"region": ["歐美"], "kind": ["影集"]},
+    "紀錄片": {"kind": ["紀錄片"]},
+    "恐怖片": {"genre": ["恐怖／驚悚"]}, "喜劇": {"genre": ["喜劇"]}, "家庭": {"genre": ["家庭"]},
+    "迪士尼動畫": {"genre": ["動畫"]}, "怪獸片": {"genre": ["科幻／奇幻"]}, "史詩奇幻": {"genre": ["科幻／奇幻"]},
+    "賽博龐克": {"genre": ["科幻／奇幻"]}, "警匪": {"genre": ["犯罪／懸疑"]}, "犯罪": {"genre": ["犯罪／懸疑"]},
+    "傳記": {"genre": ["紀實／傳記"]}, "運動": {"genre": ["紀實／傳記"]},
+}
+
+
+def _csv(v: str, limit: int = 10) -> list[str]:
+    out = []
+    for x in (v or "").split(","):
+        x = x.strip()
+        if x and x not in out and len(x) <= 20:
+            out.append(x)
+    return out[:limit]
+
+
+def _release_bucket(released: Optional[str]) -> Optional[str]:
+    if not released:
+        return None
+    today = datetime.now(timezone(timedelta(hours=8))).date()   # 以台灣時間的「今天」計算
+    days = (today - date.fromisoformat(released[:10])).days
+    if days < 0:
+        return "即將上映"
+    if days <= 14:
+        return "近 2 週"
+    if days <= 31:
+        return "2 週～1 個月"
+    return "1 個月以上"
+
+
+def _browse_attrs(t: dict, tags: set) -> dict:
+    sub = set((t.get("genres") or "").split(","))
+    return {
+        "kind": {k for k, ks in KIND_GROUPS.items() if t.get("kind") in ks},
+        "region": {t["region"]} if t.get("region") else set(),
+        "genre": {g for g, gs in GENRE_GROUPS.items() if gs & sub},
+        "released": {_release_bucket(t.get("released"))} - {None},
+        "tags": tags,
+        "platforms": {a["platform"] for a in t["availability"]},
+        "text": " ".join(str(t.get(k) or "") for k in ("title", "original", "cast_list", "director", "genres")).lower(),
+    }
+
+
+def _browse_match(a: dict, t: dict, sel: dict, skip: frozenset = frozenset()) -> bool:
+    if "q" not in skip and sel["q"] and sel["q"].lower() not in a["text"]:
+        return False
+    if "platform" not in skip and sel["platform"] and sel["platform"] not in a["platforms"]:
+        return False
+    if "mine" not in skip and sel["mine"] and not t.get("watchable_now"):
+        return False
+    for k in FILTER_KEYS + ("tags",):
+        if k not in skip and sel[k] and not (a[k] & set(sel[k])):
+            return False
+    return True
+
+
+@app.get("/api/browse")
+def browse(request: Request, q: str = "", platform: str = "", mine: bool = False, sort: str = "new",
+           tags: str = "", kind: str = "", region: str = "", genre: str = "", released: str = "", tag: str = ""):
+    """搜尋頁：關鍵字＋觀看方式，再加「官方篩選條件」或「社群情境標籤」其中一種。
+    回傳結果、每個選項的部數（facets）、整理後的條件（selected）、0 筆時的建議（suggestions）。"""
+    u = current_user(request)
+    sel = {"q": q.strip()[:50], "platform": platform if platform else "", "mine": bool(mine and u),
+           "tags": _csv(tags)}
+    raw = {"kind": kind, "region": region, "genre": genre, "released": released}
+    for k in FILTER_KEYS:
+        sel[k] = [v for v in _csv(raw[k]) if v in FILTER_OPTIONS[k]]
+    tag = tag.strip()[:20]
+    if tag:   # 從作品卡片點標籤進來：分類型標籤換成官方篩選，其餘照情境標籤
+        mapped = TAG_TO_FILTER.get(tag)
+        if mapped:
+            for k, vals in mapped.items():
+                sel[k] += [v for v in vals if v not in sel[k]]
+        elif tag not in sel["tags"]:
+            sel["tags"].append(tag)
+    uses_filters = any(sel[k] for k in FILTER_KEYS)
+    if uses_filters and sel["tags"]:
+        raise HTTPException(400, "情境標籤和篩選條件只能擇一使用")
+    mode = "tags" if sel["tags"] else "filters" if uses_filters else None
+
+    sort = sort if sort in SORTS else "new"
+    args = [(datetime.now(timezone.utc) - timedelta(days=30)).isoformat(timespec="seconds")] if sort == "popular" else []
+    titles = enrich(rows("SELECT t.* FROM titles t ORDER BY " + SORTS[sort], *args), u)
+    tag_rows = rows("SELECT title_id, tag, COUNT(*) n FROM tags GROUP BY title_id, tag")
+    by_title = defaultdict(set)
+    tag_total = Counter()
+    for r in tag_rows:
+        by_title[r["title_id"]].add(r["tag"])
+        tag_total[r["tag"]] += r["n"]
+    items = [(t, _browse_attrs(t, by_title[t["id"]])) for t in titles]
+
+    def count(s, skip, pred):
+        return sum(1 for t, a in items if _browse_match(a, t, s, skip) and pred(t, a))
+
+    results = [t for t, a in items if _browse_match(a, t, sel)]
+    every = frozenset(FILTER_KEYS + ("tags",))
+    facets = {
+        "platform": [{"value": "", "label": "全部平台", "count": count(sel, frozenset({"platform"}), lambda t, a: True),
+                      "selected": not sel["platform"]}] + [
+            {"value": p["code"], "label": p["name"], "selected": sel["platform"] == p["code"],
+             "count": count(sel, frozenset({"platform"}), lambda t, a, c=p["code"]: c in a["platforms"])}
+            for p in rows("SELECT code, name FROM platforms ORDER BY CASE code WHEN 'cinema' THEN 0 ELSE 1 END, rowid")],
+    }
+    for k in FILTER_KEYS:   # 部數＝「再勾這個會找到幾部」：不受自己這類已選條件影響；選了篩選會清掉情境標籤
+        facets[k] = [{"value": v, "label": v, "selected": v in sel[k],
+                      "count": count(sel, frozenset({k, "tags"}), lambda t, a, k=k, v=v: v in a[k])}
+                     for v in FILTER_OPTIONS[k]]
+    mood = [tg for tg, _ in sorted(tag_total.items(), key=lambda x: (-x[1], x[0])) if is_mood_tag(tg)]
+    shown = mood + [tg for tg in sel["tags"] if tg not in mood]   # 從卡片點進來的非情境標籤也要看得到
+    facets["tags"] = [{"value": tg, "label": tg, "selected": tg in sel["tags"], "mood": tg in mood,
+                       "count": count(sel, every, lambda t, a, tg=tg: tg in a["tags"])} for tg in shown]
+
+    suggestions = []
+    if not results:   # 0 筆：建議拿掉哪個條件可以找到最多
+        cands = [(k, v) for k in FILTER_KEYS + ("tags",) for v in sel[k]]
+        cands += [("platform", sel["platform"])] if sel["platform"] else []
+        cands += [("mine", "1")] if sel["mine"] else []
+        cands += [("q", sel["q"])] if sel["q"] else []
+        names = {p["code"]: p["name"] for p in rows("SELECT code, name FROM platforms")}
+        for k, v in cands:
+            s2 = {**sel, k: [x for x in sel[k] if x != v]} if isinstance(sel[k], list) else {**sel, k: "" if k != "mine" else False}
+            n = sum(1 for t, a in items if _browse_match(a, t, s2))
+            if n:
+                label = {"platform": names.get(v, v), "mine": "只看我的訂閱能看的", "q": f"關鍵字「{v}」"}.get(k, v)
+                suggestions.append({"key": k, "value": v, "label": label, "count": n})
+        suggestions.sort(key=lambda x: -x["count"])
+
+    selected = {k: sel[k] for k in ("q", "platform", "tags") + FILTER_KEYS}
+    selected.update({"mine": sel["mine"], "sort": sort})
+    return {"results": results, "total": len(results), "facets": facets, "selected": selected,
+            "suggestions": suggestions[:4], "mode": mode}
+
+
+# ---------------------------------------------------------------- 喜好選表：推薦適合的串流平台
+# 選表用的「大類別」，每一類對應片庫裡的細類型（片庫的 genres 欄位）
+QUIZ_GENRES = [(code, icon, label, sorted(GENRE_GROUPS[label])) for code, icon, label in [
+    ("action", "💥", "動作／冒險"), ("crime", "🔍", "犯罪／懸疑"), ("scifi", "🚀", "科幻／奇幻"),
+    ("drama", "🎭", "劇情"), ("family", "🏠", "家庭"), ("docu", "🎥", "紀實／傳記"),
+    ("comedy", "😂", "喜劇"), ("anime", "🎨", "動畫"), ("horror", "👻", "恐怖／驚悚"), ("romance", "💕", "愛情"),
+]]
+QUIZ_KINDS = {"any": "都可以", "movie": "電影", "series": "影集"}
+_GENRE_MAP = {code: set(subs) for code, _, _, subs in QUIZ_GENRES}
+
+
+def _kind_ok(kind: str, title_kind: str) -> bool:
+    if kind == "movie":
+        return title_kind in ("電影", "紀錄片")
+    if kind == "series":
+        return title_kind in ("影集", "實境節目", "紀錄片")
+    return True
+
+
+def _matched_groups(title: dict, codes: list[str]) -> list[str]:
+    tg = set((title.get("genres") or "").split(","))
+    return [c for c in codes if _GENRE_MAP[c] & tg]
+
+
+@app.get("/api/quiz/genres")
+def quiz_genres():
+    """選表的類別清單，附上片庫裡各有幾部作品。"""
+    titles = rows("SELECT genres FROM titles")
+    out = []
+    for code, icon, label, subs in QUIZ_GENRES:
+        n = sum(1 for t in titles if set((t["genres"] or "").split(",")) & set(subs))
+        out.append({"code": code, "icon": icon, "label": label, "count": n})
+    return {"genres": out, "kinds": [{"code": k, "label": v} for k, v in QUIZ_KINDS.items()]}
+
+
+class QuizIn(BaseModel):
+    genres: list[str] = Field(min_length=1, max_length=len(QUIZ_GENRES))
+    kind: str = "any"
+
+
+def quiz_recommend(codes: list[str], kind: str, user: Optional[dict]) -> dict:
+    """依喜歡的類別，計算每個串流平台有多少符合的作品，排出最適合的平台。
+    只用本站片庫的真實資料：訂閱內含的作品算 1 分、要另外租借的算 0.5 分，同一部符合越多類別分數越高；
+    同分時月費便宜的優先。"""
+    titles = enrich(rows("SELECT * FROM titles ORDER BY released DESC, id"), user)
+    plats = {p["code"]: p for p in rows("SELECT * FROM platforms WHERE code != 'cinema'")}
+    owned = set()
+    if user:
+        owned = {r["platform"] for r in rows("SELECT platform FROM user_platforms WHERE user_id=?", user["id"])}
+    stats = {c: {"score": 0.0, "titles": []} for c in plats}
+    cinema = []
+    for t in titles:
+        groups = _matched_groups(t, codes)
+        if not groups or not _kind_ok(kind, t["kind"]):
+            continue
+        brief = {"id": t["id"], "title": t["title"], "kind": t["kind"], "year": t["year"], "hue": t["hue"],
+                 "poster": t.get("poster"), "genres": t["genres"], "released": t.get("released"),
+                 "match": [label for code, _, label, _ in QUIZ_GENRES if code in groups]}
+        for a in t["availability"]:
+            if a["platform"] == "cinema":
+                cinema.append(brief)
+            elif a["platform"] in stats:
+                weight = 1.0 if a["access"] == "sub" else 0.5
+                stats[a["platform"]]["score"] += weight * len(groups)
+                stats[a["platform"]]["titles"].append({**brief, "access": a["access"], "price": a["price"]})
+    ranking = []
+    for code, st in stats.items():
+        p = plats[code]
+        n = len(st["titles"])
+        ranking.append({"code": code, "name": p["name"], "price": p["price"], "color": p["color"],
+                        "score": round(st["score"], 1), "count": n, "owned": code in owned,
+                        "per_title": round(p["price"] / n) if n else None, "titles": st["titles"][:6]})
+    ranking.sort(key=lambda r: (-r["score"], r["price"]))
+    best = next((r for r in ranking if r["score"] > 0), None)
+    labels = [label for code, _, label, _ in QUIZ_GENRES if code in codes]
+    if best:
+        tip = (f"你喜歡的「{'、'.join(labels)}」在 {best['name']} 上有 {best['count']} 部，"
+               f"月費 NT$ {best['price']}，平均每部約 NT$ {best['per_title']}。")
+        if best["owned"]:
+            tip += "你已經訂閱了，直接開始追吧！"
+    else:
+        tip = "目前串流片庫裡還沒有符合的作品，可以先看看院線新片，或多選幾個類別試試。"
+    return {"genres": labels, "kind": QUIZ_KINDS[kind], "best": best["code"] if best else None, "tip": tip,
+            "ranking": ranking, "cinema": cinema[:6], "catalog_size": len(titles)}
+
+
+@app.post("/api/quiz/recommend")
+def quiz(body: QuizIn, request: Request):
+    """登入或未登入都能用；有登入的話會記住這次的選擇。"""
+    codes = [c for c in dict.fromkeys(body.genres) if c in _GENRE_MAP]   # 去重、忽略不認識的類別
+    if not codes:
+        raise HTTPException(400, "請至少選一個類別")
+    kind = body.kind if body.kind in QUIZ_KINDS else "any"
+    u = current_user(request)
+    if u:
+        conn.execute("INSERT OR REPLACE INTO user_prefs (user_id, genres, kind, updated_at) VALUES (?,?,?,?)",
+                     (u["id"], ",".join(codes), kind, db.now()))
+        conn.commit()
+    return quiz_recommend(codes, kind, u)
+
+
+@app.get("/api/me/prefs")
+def my_prefs(u=Depends(require_user)):
+    p = one("SELECT genres, kind, updated_at FROM user_prefs WHERE user_id=?", u["id"])
+    if not p:
+        return {"prefs": None}
+    return {"prefs": {"genres": p["genres"].split(","), "kind": p["kind"], "updated_at": p["updated_at"]}}
 
 
 class ListItemIn(BaseModel):

@@ -149,6 +149,12 @@ CREATE TABLE IF NOT EXISTS coupons (
     active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS user_prefs (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    genres TEXT NOT NULL,            -- 喜好選表選的類別代碼，逗號分隔
+    kind TEXT NOT NULL DEFAULT 'any',
+    updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS ratings (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     title_id INTEGER NOT NULL REFERENCES titles(id) ON DELETE CASCADE,
@@ -214,7 +220,7 @@ MIGRATIONS = {
     "orders": [("original_amount", "INTEGER"), ("discount", "INTEGER NOT NULL DEFAULT 0"), ("coupon", "TEXT"),
                ("invoice_no", "TEXT"), ("refund_status", "TEXT"), ("refund_reason", "TEXT"), ("refund_at", "TEXT")],
     "lists": [("share_token", "TEXT"), ("watch_date", "TEXT")],
-    "titles": [("poster", "TEXT"), ("backdrop", "TEXT"), ("tmdb_id", "INTEGER"), ("trailer", "TEXT"),
+    "titles": [("region", "TEXT"), ("poster", "TEXT"), ("backdrop", "TEXT"), ("tmdb_id", "INTEGER"), ("trailer", "TEXT"),
                ("tmdb_checked_at", "TEXT")],
 }
 
@@ -225,6 +231,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
         for name, typ in cols:
             if name not in have:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {typ}")
+    # 舊資料庫：補上作品的製作地區（只補還沒有值的）
+    for title, region in S.REGION_OF.items():
+        conn.execute("UPDATE titles SET region=? WHERE title=? AND region IS NULL", (region, title))
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email IS NOT NULL")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_ref ON users(referral_code) WHERE referral_code IS NOT NULL")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_lists_share ON lists(share_token) WHERE share_token IS NOT NULL")
@@ -256,10 +265,10 @@ def _seed(conn: sqlite3.Connection) -> None:
     for t in S.TITLES:
         minutes = 115 if t["kind"] == "電影" else 540
         cur = conn.execute(
-            "INSERT INTO titles (title, original, released, year, kind, genres, director, cast_list, synopsis, hue, minutes)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO titles (title, original, released, year, kind, genres, director, cast_list, synopsis, hue, minutes, region)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (t["title"], t["original"], t["released"], int(t["released"][:4]), t["kind"], t["genres"], t["director"],
-             t["cast"], t["synopsis"], t["hue"], minutes),
+             t["cast"], t["synopsis"], t["hue"], minutes, S.REGION_OF.get(t["title"])),
         )
         tid = cur.lastrowid
         title_ids[t["title"]] = tid
