@@ -290,7 +290,8 @@ function openAuth(mode = "login", ref = "") {
     <p class="small muted" style="text-align:center;margin-top:14px">
       ${isLogin ? `還沒有帳號？<a href="#" id="auth-switch" class="link">免費註冊</a>`
                 : `已經有帳號？<a href="#" id="auth-switch" class="link">登入</a>`}
-    </p>`, true);
+    </p>
+    ${isLogin ? "" : `<p class="small muted" style="text-align:center">註冊即表示你同意<a class="link" href="#/legal/terms">服務條款</a>與<a class="link" href="#/legal/privacy">隱私權政策</a></p>`}`, true);
   $("#auth-switch").onclick = (e) => { e.preventDefault(); openAuth(isLogin ? "register" : "login"); };
   if (isLogin) $("#forgot-link").onclick = (e) => { e.preventDefault(); openForgot(e.target.closest("form").username.value); };
   $("#auth-form").onsubmit = async (e) => {
@@ -302,7 +303,9 @@ function openAuth(mode = "login", ref = "") {
       const r = await api(isLogin ? "/api/login" : "/api/register", { method: "POST", body });
       closeModal();
       await loadMe();
-      toast(isLogin ? "歡迎回來！" : r.referral_bonus ? `註冊成功！你獲得 ${r.referral_bonus} 天 Pro 🎉` : "註冊成功，先去「我的」設定你訂閱的平台吧");
+      toast(isLogin ? "歡迎回來！" : r.referral_bonus
+        ? (r.inviter_rewarded ? `註冊成功！你和好友都獲得 ${r.referral_bonus} 天 Pro 🎉` : `註冊成功！你獲得 ${r.referral_bonus} 天 Pro 🎉`)
+        : "註冊成功，先去「我的」設定你訂閱的平台吧");
       route();
     } catch (err) {
       $("#auth-err").textContent = err.message;
@@ -467,6 +470,7 @@ async function openTitle(id) {
             <a class="btn sm primary" href="/go/${t.id}/${a.platform}" target="_blank" rel="noopener">${a.state === "cinema" ? "查場次" : "前往觀看"} ↗</a>
           </div>`).join("")}
       </div>
+      ${providersNote(t.providers)}
 
       <h3>情境標籤</h3>
       <div class="tags" style="margin-bottom:8px">
@@ -877,7 +881,9 @@ async function viewListDetail(id) {
       <div class="row">
         <b>🔗 分享</b>
         ${l.share_token
-          ? `<button class="btn sm primary" id="share-copy">複製公開連結</button><button class="btn sm ghost" id="share-off">停止分享</button>`
+          ? `<button class="btn sm primary" id="share-copy">複製公開連結</button>
+             <a class="btn sm line-btn" href="https://social-plugins.line.me/lineit/share?url=${encodeURIComponent(`${location.origin}/s/${l.share_token}`)}" target="_blank" rel="noopener">分享到 LINE</a>
+             <button class="btn sm ghost" id="share-off">停止分享</button>`
           : `<button class="btn sm" id="share-on">產生公開連結</button><span class="muted small">沒登入的人也能看，但不能編輯</span>`}
       </div>
     </div>
@@ -929,7 +935,7 @@ async function viewListDetail(id) {
     viewListDetail(id);
   };
   if ($("#date-clear")) $("#date-clear").onclick = async () => { await api(`/api/lists/${id}/date`, { method: "PUT", body: { watch_date: null } }); viewListDetail(id); };
-  const shareUrl = (tok) => `${location.origin}/#/shared/${tok}`;
+  const shareUrl = (tok) => `${location.origin}/s/${tok}`;   // /s/ 分享頁有標題和海報，貼到 LINE 會出現預覽卡
   if ($("#share-on")) $("#share-on").onclick = async () => {
     const { token } = await api(`/api/lists/${id}/share`, { method: "POST" });
     await copyText(shareUrl(token), "公開連結已複製，可以貼到 LINE 或 IG");
@@ -989,7 +995,9 @@ async function viewMe() {
 
     <section class="section panel referral">
       <h2>🎁 邀請好友，一起送 Pro</h2>
-      <p class="muted small">好友用你的邀請碼註冊，你們<b>各得 ${me.referral_days} 天 Pro</b>。已經邀請 <b>${me.referrals}</b> 位好友，邀請獎勵還能領 <b>${Math.max(0, me.referral_max - me.referral_rewards)}</b> 次（上限 ${me.referral_max} 次）。</p>
+      <p class="muted small">好友用你的邀請碼註冊，你們<b>各得 ${me.referral_days} 天 Pro</b>。已經邀請 <b>${me.referrals}</b> 位好友，
+        你已領 <b>${me.referral_rewarded}／${me.referral_cap}</b> 次獎勵。</p>
+      ${me.referral_rewarded >= me.referral_cap ? `<p class="small">🎉 你的邀請獎勵已經領滿 ${me.referral_cap} 次了。之後好友用你的邀請碼註冊，好友本人還是會拿到 ${me.referral_days} 天 Pro。</p>` : ""}
       <div class="row">
         <span class="ref-code">${esc(me.referral_code)}</span>
         <button class="btn sm primary" id="ref-copy">複製邀請連結</button>
@@ -1115,6 +1123,7 @@ async function viewOrder(no) {
       <button class="btn">申請退款</button>
     </form>`;
   else refundHtml = `<p class="muted small">${o.status === "paid" ? "已超過 7 天退款期限。" : "訂單尚未付款。"}</p>`;
+  refundHtml += `<p class="small muted">詳見<a class="link" href="#/legal/refund">退款政策</a>。</p>`;
   view.innerHTML = `
     <a href="#/me" class="muted small">← 我的</a>
     <h1 style="margin-top:8px">訂單明細</h1>
@@ -1285,6 +1294,7 @@ async function checkout(planCode, coupon = "") {
       <div class="row"><label class="field" style="flex:1">到期日<input class="input" value="12/30"></label><label class="field" style="flex:1">CVC<input class="input" value="123"></label></div>
       <p id="pay-err" class="small" style="color:var(--danger)"></p>
       <button class="btn primary" style="width:100%">確認付款 NT$ ${o.amount}</button>
+      <p class="small muted" style="text-align:center;margin-top:8px">付款即表示你同意<a class="link" href="#/legal/terms">服務條款</a>與<a class="link" href="#/legal/refund">退款政策</a></p>
     </form>`, true);
   $("#coupon-form").onsubmit = async (e) => {
     e.preventDefault();
@@ -1495,14 +1505,43 @@ async function viewProfile(username) {
 }
 
 /* ---------------- 頁面：最省訂閱組合 ---------------- */
-async function viewSave() {
+async function viewSave(params = new URLSearchParams()) {
   if (!state.me) return loginWall("登入後，把想看的片標成「準備開追」，我們幫你算出最省錢的訂閱組合");
-  const r = await api("/api/savings");
+  const listId = params.get("list") || "", budget = params.get("budget") || "";
+  const qs = new URLSearchParams();
+  if (listId) qs.set("list_id", listId);
+  if (budget !== "") qs.set("budget", budget);
+  const r = await api("/api/savings?" + qs);
+  const go = (patch) => {
+    const p = new URLSearchParams({ list: listId, budget, ...patch });
+    [...p.keys()].forEach((k) => !p.get(k) && p.delete(k));
+    location.hash = "#/save" + (p.toString() ? "?" + p : "");
+  };
+  const sourceName = r.source.name ? `片單「${esc(r.source.name)}」` : "「準備開追／追劇中」";
+  const picker = `
+    <div class="panel save-picker">
+      <div class="row">
+        <label class="small">要算哪些片？
+          <select class="input" id="save-src" style="width:auto;margin-left:6px">
+            <option value="">我的追劇清單（準備開追＋追劇中）</option>
+            ${r.lists.map((l) => `<option value="${l.id}" ${String(l.id) === listId ? "selected" : ""}>片單：${esc(l.name)}（${l.items} 部）</option>`).join("")}
+          </select>
+        </label>
+        <form id="budget-form" class="row">
+          <label class="small">每月預算上限（選填）<input class="input" name="budget" type="number" min="0" max="100000" value="${esc(budget)}" placeholder="例如 400" style="width:120px;margin-left:6px"></label>
+          <button class="btn sm">算算看</button>
+        </form>
+      </div>
+    </div>`;
+  const wire = () => {
+    $("#save-src").onchange = (e) => go({ list: e.target.value });
+    $("#budget-form").onsubmit = (e) => { e.preventDefault(); go({ budget: e.target.budget.value }); };
+  };
   if (!r.titles) {
-    view.innerHTML = `<h1>最省訂閱組合</h1><div class="empty"><div style="font-size:3rem">💸</div>
-      <p>先把想看的作品標成「準備開追」或「追劇中」，<br>我們會算出要訂哪幾個平台最便宜、又能全部看完。</p>
-      <a class="btn primary" href="#/search">去找片</a></div>`;
-    return;
+    view.innerHTML = `<h1>最省訂閱組合</h1>${picker}<div class="empty"><div style="font-size:3rem">💸</div>
+      <p>${listId ? "這份片單還是空的，先加幾部想看的片。" : "先把想看的作品標成「準備開追」或「追劇中」，<br>我們會算出要訂哪幾個平台最便宜、又能全部看完。"}</p>
+      <a class="btn primary" href="${listId ? `#/lists/${esc(listId)}` : "#/search"}">${listId ? "回片單" : "去找片"}</a></div>`;
+    return wire();
   }
   const covered = r.how.length;
   const verdict = r.current_missing
@@ -1510,9 +1549,12 @@ async function viewSave() {
     : r.save > 0
       ? `照下面的組合，每月可以省下 <b class="save-num">${money(r.save)}</b>（一年省 ${money(r.save * 12)}）`
       : `你現在的訂閱已經是最省的組合了 👍`;
+  const rot = r.rotation;
+  const b = r.budget;
   view.innerHTML = `
     <h1>最省訂閱組合</h1>
-    <p class="muted">根據你「準備開追／追劇中」的 ${r.titles} 部作品，試遍所有平台組合，找出每月花費最少、又能看完的方案。</p>
+    <p class="muted">根據${sourceName}的 ${r.titles} 部作品，試遍所有平台組合，找出每月花費最少、又能看完的方案。</p>
+    ${picker}
     <div class="save-hero panel">
       <div class="save-compare">
         <div><div class="muted small">現在每月</div><div class="price">${money(r.current_cost)}</div></div>
@@ -1521,6 +1563,12 @@ async function viewSave() {
       </div>
       <p style="margin:12px 0 0">${verdict}</p>
     </div>
+    ${b ? `
+    <div class="panel budget-card">
+      <h2>🎯 每月預算 ${money(b.limit)}：最多可以看 ${b.count}／${b.of} 部</h2>
+      <p>${b.platforms.length ? `訂 <b>${b.platforms.map((p) => `${esc(p.name)}（${money(p.price)}）`).join("＋")}</b>` : "不訂任何平台"}${b.rented.length ? `，再租 ${b.rented.map((x) => `《${esc(x.title)}》${money(x.price)}`).join("、")}` : ""}，每月共 <b>${money(b.cost)}</b>。</p>
+      ${b.missing.length ? `<p class="small muted">預算內看不到：${b.missing.map((t) => `《${esc(t)}》`).join("、")}。可以等下個月再訂，或參考下面的輪流訂閱。</p>` : `<p class="small">預算內就能全部看完 👍</p>`}
+    </div>` : ""}
     <div class="two-col even" style="margin-top:24px">
       <section class="panel">
         <h2>建議訂閱</h2>
@@ -1541,7 +1589,65 @@ async function viewSave() {
         ${r.unavailable.length ? `<p class="small muted">目前沒有平台上架：${r.unavailable.map((t) => esc(t.title)).join("、")}</p>` : ""}
         <p class="small muted">共 ${covered} 部可在串流平台看。價格為各平台公告月費，以實際為準。</p>
       </section>
-    </div>`;
+    </div>
+    ${rot.months.length > 1 ? `
+    <section class="panel rotation-card" style="margin-top:24px">
+      <h2>🔄 輪流訂閱：一個月只訂一個平台</h2>
+      <p class="muted small">串流平台都是按月訂、隨時可以取消。一次只訂一家、看完再換下一家，就不用同時付好幾家的月費。</p>
+      <ol class="rotation">${rot.months.map((m) => `
+        <li><b>第 ${m.month} 個月：${esc(m.name)}</b> <span class="muted small">${money(m.price)}</span>
+          <div class="small muted">看 ${m.titles.map((t) => `《${esc(t)}》`).join("、")}</div></li>`).join("")}</ol>
+      <p>輪流訂總共 <b>${money(rot.rotation_cost)}</b>；如果 ${rot.months.length} 個平台同時訂 ${rot.months.length} 個月，要 ${money(rot.together_cost)}，
+        <b class="save-num">可以省 ${money(rot.saved)}</b>。</p>
+    </section>` : ""}`;
+  wire();
+}
+
+/* ---------------- 台灣上架平台（TMDB watch providers，資料來自 JustWatch） ---------------- */
+function providersNote(p) {
+  if (!p) return "";
+  const other = [...new Set([...(p.rent || []), ...(p.buy || [])])];
+  const link = typeof p.link === "string" && p.link.startsWith("https://www.themoviedb.org/") ? p.link : "";
+  if (!other.length && !link && !(p.flatrate || []).length) return "";
+  return `<p class="small muted providers-note">
+    ${other.length ? `也可以租借或購買：${other.map(esc).join("、")}<br>` : ""}
+    台灣上架資料來源：${link ? `<a class="link" href="${esc(link)}" target="_blank" rel="noopener">JustWatch（經由 TMDB）</a>` : "JustWatch（經由 TMDB）"}，實際以各平台為準。</p>`;
+}
+
+/* ---------------- 服務條款／隱私權政策／退款政策 ---------------- */
+const LEGAL = {
+  terms: ["服務條款", `
+    <p>歡迎使用 CineLoop 影聚（以下稱「本服務」）。註冊或使用本服務，即表示你同意以下條款。本服務為大學課程專題作品。</p>
+    <h2>一、帳號</h2><p>請提供正確資料並妥善保管密碼，帳號不得轉讓。發現帳號被盜用，請立即修改密碼並通知我們。</p>
+    <h2>二、使用規範</h2><p>不得發表違法、侵權、騷擾、仇恨或含有惡意程式的內容；短評有劇透請勾選「含劇透」。違反規範的內容我們可以移除，情節重大者停權。</p>
+    <h2>三、付費服務</h2><p>Pro 會員依方案期間提供進階功能，到期後自動恢復免費版。價格以結帳頁顯示為準；本網站的付款為<b>模擬金流</b>，不會實際扣款。退款依<a class="link" href="#/legal/refund">退款政策</a>辦理。</p>
+    <h2>四、邀請獎勵與優惠碼</h2><p>好友用你的邀請碼註冊，雙方各得 7 天 Pro；每位邀請人<b>最多領 10 次</b>獎勵。以不正當方式（例如大量建立假帳號）取得的獎勵或折扣，我們有權取消。優惠碼依各自的使用條件（限首購、使用次數、到期日）辦理。</p>
+    <h2>五、第三方資料</h2><p>海報、劇照與作品資料來自 TMDB；台灣串流上架資料來自 JustWatch（經由 TMDB）。上架與價格可能隨時變動，請以各平台公告為準。平台推薦測驗的結果是依本站整理的參考資料計算，不代表各平台官方說法。</p>
+    <h2>六、免責與修改</h2><p>本服務依現況提供，我們會盡力維持穩定，但不保證不中斷。條款修改時會在網站公告。</p>`],
+  privacy: ["隱私權政策", `
+    <h2>我們蒐集的資料</h2><ul>
+      <li>帳號資料：帳號、暱稱、密碼（以 PBKDF2 雜湊儲存，我們看不到原始密碼）</li>
+      <li>選填資料：Email（只用來寄重設密碼信與下架提醒）</li>
+      <li>使用紀錄：追劇狀態、評分、短評、片單、平台推薦測驗的答案、訂單、導流點擊</li></ul>
+    <h2>使用目的</h2><p>提供搜尋、推薦、社群與訂閱功能，以及統計分析與客服。我們<b>不會出售</b>你的個人資料。</p>
+    <h2>公開範圍</h2><p>你的暱稱、頭像、追劇紀錄、徽章與短評會顯示在你的個人公開頁；片單只有成員看得到，除非成員產生公開分享連結。</p>
+    <h2>Cookie 與瀏覽器儲存</h2><p>我們只使用維持登入所需的 Cookie（HttpOnly），以及私人展示模式的通行 Cookie（30 天）；沒登入時做的平台推薦測驗、深色模式設定只存在你自己的瀏覽器。本站不使用第三方廣告追蹤。</p>
+    <h2>付款資料</h2><p>本站為模擬金流，不儲存任何信用卡號碼。</p>
+    <h2>你的權利</h2><p>你可以在「我的」頁面修改 Email 與密碼，也可以要求查詢、更正或刪除你的資料。</p>`],
+  refund: ["退款政策", `
+    <ul>
+      <li>Pro 方案付款後 <b>7 天內</b>，可以在「我的 → 訂單紀錄 → 訂單明細」申請退款，每筆訂單限申請一次。</li>
+      <li>管理員審核通過後，款項原路退回，並<b>扣回這筆訂單給的 Pro 天數</b>；電子發票同時作廢。</li>
+      <li>使用優惠碼的訂單，以實際付款金額退款，優惠碼不會返還。</li>
+      <li>邀請好友獲得的免費 Pro 天數不適用退款。</li></ul>
+    <p class="small muted">本站為課程示範專案，付款、退款與電子發票皆為模擬，不會產生真實金流。</p>`],
+};
+function viewLegal(kind) {
+  const doc = LEGAL[kind];
+  if (!doc) { view.innerHTML = `<div class="empty">找不到頁面</div>`; return; }
+  view.innerHTML = `<div class="prose panel">
+    <div class="row small legal-tabs">${Object.entries(LEGAL).map(([k, d]) => `<a class="chip ${k === kind ? "on" : ""}" href="#/legal/${k}">${d[0]}</a>`).join("")}</div>
+    <h1>${doc[0]}</h1>${doc[1]}<p class="small muted">最後更新：2026 年 12 月</p></div>`;
 }
 
 function loginWall(msg) {
@@ -1696,8 +1802,9 @@ async function route() {
     else if (name === "pro") await viewPro();
     else if (name === "admin") await viewAdmin();
     else if (name === "reset") await viewReset(params);
-    else if (name === "quiz") await viewQuiz();
-    else if (name === "save") await viewSave();
+    else if (name === "save") await viewSave(params);
+    else if (name === "legal") viewLegal(seg[1]);
+    else if (name === "quiz") await viewQuiz(params);
     else if (name === "u" && seg[1]) await viewProfile(decodeURIComponent(seg[1]));
     else if (name === "shared" && seg[1]) await viewShared(seg[1]);
     else if (name === "orders" && seg[1]) await viewOrder(decodeURIComponent(seg[1]));
@@ -1724,6 +1831,7 @@ window.addEventListener("hashchange", () => {
 (async function init() {
   [state.platforms, state.config] = await Promise.all([api("/api/platforms"), api("/api/config")]);
   if (state.config.tmdb) $("#tmdb-credit").hidden = false;
+  if (state.config.justwatch) $("#jw-credit").hidden = false;
   setTheme(document.documentElement.dataset.theme || "light");
   $("#theme-btn").onclick = () => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});

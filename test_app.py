@@ -354,7 +354,7 @@ def test_referral_reward_capped_at_10():
                                           "display_name": f"好友{i}", "ref": code})
         assert r.status_code == 200 and r.json()["referral_bonus"] == 7   # 新會員一定拿到獎勵
     me = inviter.get("/api/me").json()["user"]
-    assert me["referrals"] == 12 and me["referral_rewards"] == 10 and me["referral_max"] == 10
+    assert me["referrals"] == 12 and me["referral_rewarded"] == 10 and me["referral_cap"] == 10
     days = (main.datetime.fromisoformat(me["pro_until"]) - main.datetime.now(main.timezone.utc)).days
     assert 69 <= days <= 70   # 只領到 10 次 × 7 天
     texts = [n["text"] for n in inviter.get("/api/notifications").json()["items"] if n["kind"] == "referral"]

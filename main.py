@@ -4,6 +4,7 @@
 """
 import hashlib
 import os
+import json
 import re
 import secrets
 import threading
@@ -114,7 +115,8 @@ def public_user(u):
 
 
 REFERRAL_DAYS = 7   # 推薦好友：雙方各送 7 天 Pro
-REFERRAL_MAX_REWARDS = 10   # 每位邀請人最多領 10 次獎勵，防止開假帳號刷 Pro
+REFERRAL_CAP = 10   # 每位邀請人最多領 10 次獎勵（防止開一堆帳號刷 Pro）
+REFERRAL_MAX_REWARDS = REFERRAL_CAP
 
 
 def extend_pro(uid: int, days: int) -> str:
@@ -189,25 +191,30 @@ def register(body: RegisterIn, response: Response, request: Request):
     if email_taken(email):
         raise HTTPException(409, "這個 Email 已經綁定其他帳號")
     inviter = None
-    if body.ref and body.ref.strip():
-        inviter = one("SELECT id FROM users WHERE referral_code=?", body.ref.strip().upper())
+    reward_inviter = False
+    if body.ref and body.ref.strip():   # 邀請碼一律在後端驗證
+        inviter = one("SELECT id FROM users WHERE referral_code=?", re.sub(r"[^A-Za-z0-9]", "", body.ref).upper())
         if not inviter:
             raise HTTPException(400, "邀請碼不存在，請確認後再試（也可以留空）")
+        logged_in = current_user(request)
+        if logged_in and logged_in["id"] == inviter["id"]:   # 自己登入中又用自己的邀請碼開新帳號
+            raise HTTPException(400, "不能用自己的邀請碼註冊新帳號")
+        rewarded = one("SELECT COUNT(*) n FROM users WHERE referred_by=? AND referral_rewarded=1", inviter["id"])["n"]
+        reward_inviter = rewarded < REFERRAL_CAP
     cur = conn.execute(
-        "INSERT INTO users (username, display_name, avatar, pw_hash, email, referral_code, referred_by, created_at) "
-        "VALUES (?,?,?,?,?,?,?,?)",
+        "INSERT INTO users (username, display_name, avatar, pw_hash, email, referral_code, referred_by, "
+        "referral_rewarded, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
         (body.username.lower(), body.display_name.strip(), "🍿", hash_password(body.password), email,
-         db.new_referral_code(conn), inviter["id"] if inviter else None, db.now()))
+         db.new_referral_code(conn), inviter["id"] if inviter else None,
+         int(reward_inviter), db.now()))
     uid = cur.lastrowid
-    if inviter:   # 推薦好友：新會員一定拿到獎勵；邀請人最多領 REFERRAL_MAX_REWARDS 次
+    if inviter:   # 推薦好友：新會員一定拿到；邀請人最多領 REFERRAL_CAP 次
         extend_pro(uid, REFERRAL_DAYS)
-        earned = one("SELECT COUNT(*) n FROM users WHERE referred_by=? AND referral_rewarded=1", inviter["id"])["n"]
-        if earned < REFERRAL_MAX_REWARDS:
+        if reward_inviter:
             extend_pro(inviter["id"], REFERRAL_DAYS)
-            conn.execute("UPDATE users SET referral_rewarded=1 WHERE id=?", (uid,))
     conn.commit()
     _start_session(response, uid)
-    return {"ok": True, "referral_bonus": REFERRAL_DAYS if inviter else 0}
+    return {"ok": True, "referral_bonus": REFERRAL_DAYS if inviter else 0, "inviter_rewarded": reward_inviter}
 
 
 @app.post("/api/login")
@@ -239,10 +246,9 @@ def me(request: Request):
     return {"user": {**public_user(u), "plan": u["plan"], "pro_until": u["pro_until"], "platforms": plats,
                      "email": u["email"], "badges": badges(u["id"]), "referral_code": u["referral_code"],
                      "referrals": one("SELECT COUNT(*) n FROM users WHERE referred_by=?", u["id"])["n"],
-                     "referral_rewards": one("SELECT COUNT(*) n FROM users WHERE referred_by=? AND referral_rewarded=1",
-                                             u["id"])["n"],
-                     "referral_max": REFERRAL_MAX_REWARDS,
-                     "referral_days": REFERRAL_DAYS}}
+                     "referral_rewarded": one("SELECT COUNT(*) n FROM users WHERE referred_by=? AND referral_rewarded=1",
+                                              u["id"])["n"],
+                     "referral_cap": REFERRAL_CAP, "referral_days": REFERRAL_DAYS}}
 
 
 # ---------------------------------------------------------------- 忘記密碼／修改密碼
@@ -369,7 +375,8 @@ def set_platforms(body: PlatformsIn, u=Depends(require_user)):
 @app.get("/api/config")
 def config():
     """前端需要知道的設定（不含任何金鑰）。"""
-    return {"tmdb": tmdb.enabled(), "tmdb_img": tmdb.IMG, "mail": mailer.configured()}
+    has_jw = bool(one("SELECT 1 AS x FROM titles WHERE tw_providers IS NOT NULL LIMIT 1"))
+    return {"tmdb": tmdb.enabled(), "tmdb_img": tmdb.IMG, "mail": mailer.configured(), "justwatch": has_jw}
 
 
 @app.get("/api/platforms")
@@ -490,6 +497,12 @@ def title_detail(tid: int, request: Request):
     t["rating_dist"] = {str(n): 0 for n in range(1, 6)}
     for r in rows("SELECT stars, COUNT(*) n FROM ratings WHERE title_id=? GROUP BY stars", tid):
         t["rating_dist"][str(r["stars"])] = r["n"]
+    # 台灣上架平台（TMDB watch providers，資料來自 JustWatch）：租借／購買只列名稱，沒有價格
+    try:
+        t["providers"] = json.loads(t.pop("tw_providers") or "null")
+    except ValueError:
+        t["providers"] = None
+    t.pop("providers_checked_at", None)
     return t
 
 
@@ -890,6 +903,38 @@ def shared_list(token: str, request: Request):
     return l
 
 
+@app.get("/s/{token}", include_in_schema=False)
+def share_preview(token: str, request: Request):
+    """給 LINE、Facebook 抓預覽用的分享頁：有標題、說明、海報（Open Graph），人打開會自動轉到片單頁。
+    注意：如果開了私人展示模式（SITE_ACCESS_KEY），LINE 抓不到預覽，但收到連結的人照樣能用通行連結進來。"""
+    import html as _html
+    from fastapi.responses import HTMLResponse
+    l = one("SELECT id, name, watch_date FROM lists WHERE share_token=?", token) if token else None
+    if not l:
+        return HTMLResponse("<!DOCTYPE html><meta charset='utf-8'><p>這個分享連結已失效。</p><a href='/'>回 CineLoop 首頁</a>",
+                            status_code=404)
+    items = rows("SELECT t.title, t.poster FROM list_items i JOIN titles t ON t.id=i.title_id WHERE i.list_id=? "
+                 "ORDER BY (SELECT COUNT(*) FROM list_votes v WHERE v.list_id=i.list_id AND v.title_id=i.title_id) DESC, "
+                 "i.created_at", l["id"])
+    e = _html.escape
+    names = "、".join(f"《{t['title']}》" for t in items[:4]) + ("⋯⋯" if len(items) > 4 else "")
+    desc = (f"共 {len(items)} 部：{names}" if items else "一份還在建立中的片單") + \
+           (f"｜約好 {l['watch_date'].replace('T', ' ')[:16]} 一起看" if l["watch_date"] else "")
+    poster = next((t["poster"] for t in items if t["poster"]), None)
+    img = f"{tmdb.IMG}w500{poster}" if poster else None   # LINE／Facebook 不支援 SVG，沒有海報就不放圖
+    target = f"/#/shared/{token}"
+    title = f"片單「{l['name']}」｜CineLoop 影聚"
+    return HTMLResponse(f"""<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>{e(title)}</title>
+<meta name="robots" content="noindex, nofollow">
+<meta property="og:type" content="website"><meta property="og:site_name" content="CineLoop 影聚">
+<meta property="og:title" content="{e(title)}"><meta property="og:description" content="{e(desc)}">
+<meta property="og:url" content="{e(str(request.url))}">{f'<meta property="og:image" content="{e(img)}">' if img else ""}
+<meta name="twitter:card" content="summary_large_image">
+<meta http-equiv="refresh" content="0; url={e(target)}"></head>
+<body><p><a href="{e(target)}">前往 CineLoop 查看片單「{e(l['name'])}」</a></p></body></html>""")
+
+
 @app.get("/api/profile/{username}")
 def profile(username: str, request: Request):
     """個人公開頁：追劇紀錄、徽章、短評（劇透短評維持遮罩）。"""
@@ -916,7 +961,7 @@ def profile(username: str, request: Request):
 
 
 # ---------------------------------------------------------------- 最省訂閱組合計算
-def plan_savings(title_ids: list[int], owned: set[str]) -> dict:
+def plan_savings(title_ids: list[int], owned: set[str], budget: Optional[int] = None) -> dict:
     """找出能看完所有想看作品、每月花費最少的訂閱組合。
     每部片可以：被某個訂閱平台涵蓋，或單次租借（取最便宜的租借價）。院線片另外列出、不計入。
     平台只有 7 個，所以直接試遍 2^7 = 128 種組合，保證找到最便宜的解。"""
@@ -982,14 +1027,75 @@ def plan_savings(title_ids: list[int], owned: set[str]) -> dict:
         "how": how,
         "cinema_only": cinema_only,
         "unavailable": unavailable,
+        "rotation": _rotation(how, plats, titles),
+        "budget": _budget_plan(budget, watchable, codes, plats, titles) if budget is not None else None,
     }
 
 
+def _rotation(how: list[dict], plats: dict, titles: dict) -> dict:
+    """輪流訂閱：一個月只訂一個平台、看完再換下一個（片多的平台先看）。
+    跟「同時訂好幾個月」比，總花費一樣是每個平台一個月，但不會同時付好幾家的月費。"""
+    groups = defaultdict(list)
+    for h in how:
+        if h["kind"] == "sub":
+            groups[h["via"]].append(titles[h["title_id"]]["title"])
+    order = sorted(groups.items(), key=lambda kv: (-len(kv[1]), plats[kv[0]]["price"]))
+    months = [{"month": i + 1, "code": c, "name": plats[c]["name"], "price": plats[c]["price"], "titles": ts}
+              for i, (c, ts) in enumerate(order)]
+    rotation_cost = sum(m["price"] for m in months)
+    together_cost = rotation_cost * len(months)   # 同時訂、而且一樣要花這麼多個月才看得完
+    return {"months": months, "rotation_cost": rotation_cost, "together_cost": together_cost,
+            "saved": together_cost - rotation_cost}
+
+
+def _budget_plan(budget: int, watchable: list, codes: list[str], plats: dict, titles: dict) -> dict:
+    """預算模式：每月不超過 budget 元，最多能看幾部（同樣部數選比較便宜的）。剩下的錢從最便宜的租借補。"""
+    best = None
+    for mask in range(1 << len(codes)):
+        combo = {codes[i] for i in range(len(codes)) if mask >> i & 1}
+        cost = sum(plats[c]["price"] for c in combo)
+        if cost > budget:
+            continue
+        seen, rent_cost, rented = [], 0, []
+        left = []
+        for tid, subs, rent in watchable:
+            if subs & combo:
+                seen.append(tid)
+            elif rent:
+                left.append((rent["price"], tid, rent["platform"]))
+        for price, tid, plat in sorted(left):
+            if cost + rent_cost + price <= budget:
+                rent_cost += price
+                seen.append(tid)
+                rented.append({"title": titles[tid]["title"], "price": price,
+                               "platform_name": plats[plat]["name"] if plat in plats else plat})
+        key = (-len(seen), cost + rent_cost, len(combo))
+        if best is None or key < best[0]:
+            best = (key, combo, cost, rent_cost, seen, rented)
+    _, combo, cost, rent_cost, seen, rented = best
+    return {"limit": budget, "cost": cost + rent_cost, "count": len(seen), "of": len(watchable),
+            "platforms": [{"code": c, "name": plats[c]["name"], "price": plats[c]["price"]}
+                          for c in sorted(combo, key=lambda c: -plats[c]["price"])],
+            "rented": rented,
+            "missing": [titles[tid]["title"] for tid, _, _ in watchable if tid not in seen]}
+
+
 @app.get("/api/savings")
-def savings(u=Depends(require_user)):
-    ids = [r["title_id"] for r in rows("SELECT title_id FROM watch WHERE user_id=? AND status IN ('want','watching')", u["id"])]
+def savings(u=Depends(require_user), list_id: Optional[int] = None, budget: Optional[int] = None):
+    """最省訂閱組合。預設算「準備開追／追劇中」；帶 list_id 就改算那份片單；帶 budget 會多算預算模式。"""
+    if budget is not None and not 0 <= budget <= 100000:
+        raise HTTPException(400, "預算請填 0～100000")
+    if list_id:
+        _member(list_id, u["id"])
+        ids = [r["title_id"] for r in rows("SELECT title_id FROM list_items WHERE list_id=? ORDER BY created_at", list_id)]
+    else:
+        ids = [r["title_id"] for r in rows("SELECT title_id FROM watch WHERE user_id=? AND status IN ('want','watching')", u["id"])]
     owned = {r["platform"] for r in rows("SELECT platform FROM user_platforms WHERE user_id=?", u["id"])}
-    return plan_savings(ids, owned)
+    res = plan_savings(ids, owned, budget)
+    res["lists"] = rows("SELECT l.id, l.name, (SELECT COUNT(*) FROM list_items i WHERE i.list_id=l.id) items "
+                        "FROM lists l JOIN list_members m ON m.list_id=l.id WHERE m.user_id=? ORDER BY l.id DESC", u["id"])
+    res["source"] = {"list_id": list_id, "name": one("SELECT name FROM lists WHERE id=?", list_id)["name"] if list_id else None}
+    return res
 
 
 # ---------------------------------------------------------------- 搜尋頁：官方篩選條件 × 社群情境標籤

@@ -23,13 +23,15 @@
 main.py        API 路由：帳號（忘記／修改密碼、邀請碼，邀請人獎勵上限 10 次）、搜尋（自動完成、4 種排序）、
                搜尋頁 /api/browse（官方篩選條件 × 社群情境標籤，擇一）、喜好選表推薦串流平台（/api/quiz/*）、評分、社群、
                通知中心、刪除自己的短評、個人公開頁、片單（投票、揪團、分享）、推薦、最省訂閱組合、
+               省錢頁（選片單、預算模式、輪流訂閱）、片單分享預覽頁 /s/{token}（LINE／Facebook 預覽卡）、
                訂閱結帳（優惠碼、電子發票、退款）、下架提醒、管理員後台（營收圖、CSV、優惠碼成效、轉換漏斗、ARPU、退款審核）、
                CPA 導流、安全性 HTTP 標頭（CSP 等）
 db.py          資料表結構與示範資料；資料庫是空的時候才會寫入；舊資料庫缺欄位時會自動補上（MIGRATIONS）
-tmdb.py        TMDB 海報／劇照／預告片匯入（有 TMDB_API_KEY 才執行，啟動時在背景跑）
+tmdb.py        TMDB 海報／劇照／預告片匯入，以及台灣串流上架平台（watch providers，資料來自 JustWatch）
+               （有 TMDB_API_KEY 才執行，啟動時在背景跑；只新增 TMDB 確認的「訂閱內含」平台，不刪除手動資料）
 mailer.py      寄信（忘記密碼、下架提醒）；沒設定 SMTP 時信件內容只印在伺服器紀錄
 access.py      私人展示模式（SITE_ACCESS_KEY 通關碼）＋禁止搜尋引擎收錄；啟動指令改成 uvicorn access:app
-test_app.py / test_access.py   pytest 自動化測試（pip install pytest httpx 後執行 pytest -q），共 39 項
+test_app.py / test_access.py / test_round3.py   pytest 自動化測試（pip install pytest httpx 後執行 pytest -q），共 49 項
 manifest.webmanifest / sw.js / icon.svg   PWA：手機可以「加到主畫面」
 seed_data.py   片庫：25 部 2026 年 11 月的真實院線電影與串流作品（資料來源寫在檔案開頭）
 security.py    PBKDF2 密碼雜湊、session token
@@ -75,7 +77,9 @@ uvicorn main:app --reload            # http://localhost:8000 ，API 文件在 /d
 3. **付款是模擬的**：`payments.py` 的 MockGateway 任何人都能「付款成功」→ 要接真實金流
 4. **片庫是手動整理的**：已可用 TMDB 顯示真實海報（要設定 `TMDB_API_KEY`），沒設定時是 CSS 設計款海報；串流平台的台灣上架狀態沒有逐一查證
 5. **登入功能**：已有忘記密碼（Email 重設連結）與修改密碼；還沒有 email 驗證、第三方登入；登入次數限制存在記憶體裡（重啟就重置）
-6. **有 39 項自動化測試，但還沒有 CI**（每次改完要自己在本機跑 `pytest -q`）
+6. **有 49 項自動化測試，但還沒有 CI**（每次改完要自己在本機跑 `pytest -q`）
+7. **推薦獎勵防刷**：每位邀請人最多領 10 次（`REFERRAL_CAP`）、登入中不能用自己的邀請碼開新帳號；
+   沒有 Email 驗證，所以換瀏覽器開假帳號還是擋不完，上限是最後一道保護
 
 ## 開發路線（建議優先順序）
 
@@ -99,6 +103,10 @@ uvicorn main:app --reload            # http://localhost:8000 ，API 文件在 /d
 
 - 示範資料**不放假評分、假短評、假下架日期**：星等評分只來自真實使用者；下架提醒只在作品有真實下架日期時出現
 - 電子發票是課程示範的模擬畫面，頁面上已標示「非真實統一發票」
+- 台灣上架平台：TMDB 的 watch providers 只寫進「訂閱內含」平台；租借／購買沒有價格，只在作品頁列名稱，不寫進 availability（否則「省錢」會把它當成 0 元）
+- 使用 watch providers 必須標示資料來源是 JustWatch（頁尾 `#jw-credit`、作品頁「在哪裡看」下方）
+- 政策頁在前端 `#/legal/terms`、`#/legal/privacy`、`#/legal/refund`（內容在 app.js 的 `LEGAL`），改功能時記得同步改條款
+- 片單分享連結是 `/s/{token}`（後端產生 Open Graph 預覽，再轉到 `#/shared/{token}`）；私人展示模式下 LINE 抓不到預覽
 
 ## 圖片與版權規則（重要）
 
