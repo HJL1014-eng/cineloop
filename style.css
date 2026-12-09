@@ -549,3 +549,24 @@ a.avatar { text-decoration: none; }
   .plat-row { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 6px; scrollbar-width: thin; -webkit-overflow-scrolling: touch; }
   .plat-row .chip { flex: none; }
 }
+
+/* ================================================================
+   第三輪（2026-12-09）：政策頁、省錢頁預算／輪流訂、分享到 LINE、JustWatch 出處
+   ================================================================ */
+.foot-links { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px 16px; margin-top: 10px; font-weight: 700; }
+.foot-links a:hover { text-decoration: underline; }
+.line-btn { background: #06c755; color: #fff; }
+.prose { max-width: 780px; }
+.prose h2 { font-size: 1.2rem; margin-top: 1.4em; }
+.prose li { margin-bottom: 6px; }
+.legal-tabs { gap: 8px; margin-bottom: 14px; }
+.save-picker { margin: 0 0 20px; }
+.save-picker .row { gap: 14px 24px; }
+.budget-card { margin-top: 20px; background: var(--sun); color: var(--on-sticker); }
+.budget-card h2 { font-size: 1.25rem; }
+.budget-card .muted { color: #5c5346; }
+.rotation { padding-left: 1.3em; margin: 10px 0; }
+.rotation li { margin-bottom: 10px; }
+.providers-note { margin: -6px 0 16px; line-height: 1.7; }
+[data-theme="dark"] .line-btn { color: #fff; }
+[data-theme="dark"] .save-num { color: var(--on-sticker); }

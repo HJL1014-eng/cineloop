@@ -5,7 +5,11 @@
 - 伺服器啟動時在背景執行，把找到的圖片路徑存進 titles 表；已經查過的作品不會重查。
 - 圖片只使用 TMDB 官方圖片網址（image.tmdb.org），不從其他網站抓圖。
 
+- 也會抓台灣（TW）的串流上架平台（TMDB watch providers，資料來自 JustWatch），只「新增」TMDB 確認的訂閱平台，
+  不刪除原本手動整理的資料；TMDB 沒有租借價格，所以租借／購買平台只顯示名稱、不寫進 availability。
+
 TMDB 規定：網站上必須標示「This product uses the TMDB API but is not endorsed or certified by TMDB」。
+watch providers 的資料必須標示來源是 JustWatch。
 免費 API 僅限非商業用途，營利前要先向 TMDB 申請商業授權。
 
 手動執行（例如想強制重新抓圖）：
@@ -30,6 +34,26 @@ KEY = os.environ.get("TMDB_API_KEY", "").strip()
 
 _SEASON_RE = re.compile(r"\s*(第\s*([一二三四五六七八九十\d]+)\s*季|Season\s*(\d+))\s*$", re.I)
 _CN_NUM = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+TV_KINDS = ("影集", "實境節目")   # 這些在 TMDB 是「tv」，其他（電影、紀錄片）是「movie」
+
+# TMDB／JustWatch 的平台名稱 → 本站平台代碼（seed_data.PLATFORMS）
+PROVIDER_RULES = [
+    (r"netflix", "netflix"),
+    (r"disney", "disney"),
+    (r"hbo|^max\b", "hbogo"),
+    (r"friday", "friday"),
+    (r"kktv", "kktv"),
+    (r"amazon|prime video", "prime"),
+    (r"catchplay", "catchplay"),
+]
+
+
+def provider_code(name: str) -> str | None:
+    n = (name or "").lower()
+    for pattern, code in PROVIDER_RULES:
+        if re.search(pattern, n):
+            return code
+    return None
 
 
 def enabled() -> bool:
@@ -88,7 +112,7 @@ def _trailer(kind: str, tid: int) -> str | None:
 
 def lookup(title: dict) -> dict:
     """依片名查 TMDB，回傳 {tmdb_id, poster, backdrop, trailer}；查不到則回傳空 dict。"""
-    is_tv = title.get("kind") == "影集"
+    is_tv = title.get("kind") in TV_KINDS   # 修正：實境節目以前會被當成電影去搜尋
     kind = "tv" if is_tv else "movie"
     date_key = "first_air_date" if is_tv else "release_date"
     original, season = split_season(title.get("original") or "")
@@ -121,7 +145,58 @@ def lookup(title: dict) -> dict:
     return {"tmdb_id": hit["id"], "poster": poster, "backdrop": backdrop, "trailer": trailer}
 
 
-def sync(refresh_all: bool = False, log=print) -> int:
+def watch_providers(kind: str, tmdb_id: int) -> dict:
+    """台灣的串流上架平台：{link, flatrate:[名稱], rent:[名稱], buy:[名稱]}（資料來自 JustWatch）。"""
+    tw = (_get(f"/{kind}/{tmdb_id}/watch/providers").get("results") or {}).get("TW") or {}
+    out = {"link": tw.get("link") if str(tw.get("link", "")).startswith("https://www.themoviedb.org/") else None}
+    for k in ("flatrate", "rent", "buy"):
+        out[k] = sorted({p.get("provider_name", "") for p in tw.get(k, []) if p.get("provider_name")})
+    return out
+
+
+def apply_providers(conn, title_id: int, prov: dict) -> int:
+    """把 TMDB 確認的「訂閱內含」平台補進 availability（只新增、不刪除）。回傳新增幾筆。"""
+    codes = {r[0] for r in conn.execute("SELECT code FROM platforms WHERE code != 'cinema'")}
+    added = 0
+    for name in prov.get("flatrate", []):
+        code = provider_code(name)
+        if code in codes:
+            added += conn.execute("INSERT OR IGNORE INTO availability (title_id, platform, access, price) VALUES (?,?,'sub',0)",
+                                  (title_id, code)).rowcount
+    return added
+
+
+def sync_providers(log=None) -> int:
+    """替已經對應到 TMDB 的作品抓台灣上架平台；已經抓過的不重抓。回傳新增的上架筆數。"""
+    log = log or _log
+    if not enabled():
+        return 0
+    conn = db.connect()
+    try:
+        added = 0
+        todo = conn.execute("SELECT id, title, kind, tmdb_id FROM titles "
+                            "WHERE tmdb_id IS NOT NULL AND providers_checked_at IS NULL").fetchall()
+        for t in [dict(r) for r in todo]:
+            try:
+                prov = watch_providers("tv" if t["kind"] in TV_KINDS else "movie", t["tmdb_id"])
+            except Exception as e:  # 網路錯誤不要讓網站壞掉，下次啟動再試
+                log(f"[TMDB] 《{t['title']}》上架平台查詢失敗：{e}")
+                continue
+            added += apply_providers(conn, t["id"], prov)
+            conn.execute("UPDATE titles SET tw_providers=?, providers_checked_at=? WHERE id=?",
+                         (json.dumps(prov, ensure_ascii=False), db.now(), t["id"]))
+            conn.commit()
+            time.sleep(0.15)
+        return added
+    finally:
+        conn.close()
+
+
+def _log(msg: str) -> None:
+    print(msg, flush=True)   # flush：背景執行緒的訊息才會馬上出現在 Render 的 Logs
+
+
+def sync(refresh_all: bool = False, log=_log) -> int:
     """把片庫裡的作品對應到 TMDB，回傳成功找到圖片的數量。"""
     if not enabled():
         return 0
@@ -158,7 +233,9 @@ def sync_in_background() -> None:
 
     def run():
         n = sync()
-        print(f"[TMDB] 圖片同步完成，新增 {n} 張海報")
+        print(f"[TMDB] 圖片同步完成，新增 {n} 張海報", flush=True)
+        p = sync_providers()
+        print(f"[TMDB] 台灣上架平台同步完成，新增 {p} 筆（資料來自 JustWatch）", flush=True)
 
     threading.Thread(target=run, name="tmdb-sync", daemon=True).start()
 
@@ -168,3 +245,9 @@ if __name__ == "__main__":
         sys.exit("請先設定環境變數 TMDB_API_KEY")
     db.init_db()
     print(f"完成，找到 {sync(refresh_all='--all' in sys.argv)} 張海報")
+    if "--all" in sys.argv:
+        c = db.connect()
+        c.execute("UPDATE titles SET providers_checked_at=NULL")
+        c.commit()
+        c.close()
+    print(f"台灣上架平台：新增 {sync_providers()} 筆")

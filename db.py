@@ -221,7 +221,8 @@ MIGRATIONS = {
                ("invoice_no", "TEXT"), ("refund_status", "TEXT"), ("refund_reason", "TEXT"), ("refund_at", "TEXT")],
     "lists": [("share_token", "TEXT"), ("watch_date", "TEXT")],
     "titles": [("region", "TEXT"), ("poster", "TEXT"), ("backdrop", "TEXT"), ("tmdb_id", "INTEGER"), ("trailer", "TEXT"),
-               ("tmdb_checked_at", "TEXT")],
+               ("tmdb_checked_at", "TEXT"),
+               ("tw_providers", "TEXT"), ("providers_checked_at", "TEXT")],   # 台灣串流平台（TMDB／JustWatch）
 }
 
 
@@ -250,6 +251,8 @@ def init_db() -> None:
         conn.executemany(
             "INSERT INTO coupons (code, description, kind, value, max_uses, first_order_only, created_at) VALUES (?,?,?,?,?,?,?)",
             [(c, d, k, v, m, f, now()) for c, d, k, v, m, f in S.COUPONS])
+    # 舊資料：在加上「最多 10 次」之前透過邀請碼註冊的會員，當作邀請人已經領過獎勵
+    conn.execute("UPDATE users SET referral_rewarded=1 WHERE referred_by IS NOT NULL AND referral_rewarded IS NULL")
     # 還沒有邀請碼的帳號（示範帳號、舊帳號）補上邀請碼
     for (uid,) in conn.execute("SELECT id FROM users WHERE referral_code IS NULL").fetchall():
         conn.execute("UPDATE users SET referral_code=? WHERE id=?", (new_referral_code(conn), uid))
